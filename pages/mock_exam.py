@@ -7,6 +7,7 @@
 import streamlit as st
 import time
 import uuid
+import logging
 from datetime import datetime
 from utils.data_manager import (
     MOCK_EXAM_CONFIG, SUPER_CATEGORY_MAP, extract_questions, check_answer, get_answer_display,
@@ -16,6 +17,8 @@ from utils.data_manager import (
     sync_session_identity, refresh_stats_cache_after_submit,
 )
 from utils.answer_card import render_answer_card
+
+_logger = logging.getLogger(__name__)
 
 
 def _get_cached_qstats(qid):
@@ -352,7 +355,16 @@ def _show_exam_subject(subject_key):
     # ---- 自动保存：每 5 分钟静默保存 ----
     _now = time.time()
     if _now - st.session_state.get("mock_last_auto_save", _now) >= 300:
-        _save_mock_draft(subject_key, auto_save=True)
+        try:
+            _save_mock_draft(subject_key, auto_save=True)
+        except Exception as e:
+            # 🩸 后台自动保存绝不能把答题界面打成红屏：断网/连接被服务端回收时
+            # 只是这一轮没存上，答题状态全在 session_state 里，5 分钟后还会再存；
+            # 交卷写正式记录时若仍失败，那里会给出明确报错。
+            _logger.warning(
+                "模拟考自动保存失败（%s / %s）：%s: %s",
+                _exam_type, subject_key, type(e).__name__, e,
+            )
         st.session_state.mock_last_auto_save = _now
 
     cfg = MOCK_EXAM_CONFIG[subject_key]

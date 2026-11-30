@@ -2581,27 +2581,44 @@ class SQLiteDataAccess(DataAccess):
 
     def save_draft(self, prefix: str, draft_id: str, data: dict, exam_type=None, user_id=None) -> None:
         uid = self._uid(user_id)
-        conn = self._get_conn()
-        try:
-            cur = conn.cursor()
-            cur.execute("""
-                INSERT OR REPLACE INTO drafts (id, user_id, prefix, draft_id, data, saved_at, exam_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                self._draft_pk(uid, prefix, draft_id),
-                uid,
-                prefix,
-                draft_id,
-                json.dumps(data, ensure_ascii=False, indent=2),
-                datetime.now().isoformat(),
-                exam_type or DEFAULT_EXAM_TYPE,
-            ))
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        # 取到陈旧连接（服务端已掐断、客户端还没察觉）时换一条重试一次。
+        # 🩸 为什么重试是安全的：① 失败发生在事务提交之前，没有半截写入；
+        #    ② 这条 SQL 是 upsert（INSERT OR REPLACE / ON CONFLICT DO UPDATE），
+        #    天然幂等，重复执行结果相同。
+        # 🩸 为什么只认 "连接已关闭"：连接池吐给我们一条死连接时，第一次 execute
+        #    抛的就是 InterfaceError 且 psycopg2 已把 conn.closed 置真；而**事务
+        #    执行到一半断链**抛的是 OperationalError，连接同样会被标死 —— 那种
+        #    情况不能重试（可能已提交），必须原样抛出让人看见。
+        #    判据用 getattr(conn, "closed", False)：SQLite 的 Connection 没有这个
+        #    属性，因此本地库永远不重试。
+        for attempt in (1, 2):
+            conn = self._get_conn()
+            try:
+                cur = conn.cursor()
+                cur.execute("""
+                    INSERT OR REPLACE INTO drafts (id, user_id, prefix, draft_id, data, saved_at, exam_type)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    self._draft_pk(uid, prefix, draft_id),
+                    uid,
+                    prefix,
+                    draft_id,
+                    json.dumps(data, ensure_ascii=False, indent=2),
+                    datetime.now().isoformat(),
+                    exam_type or DEFAULT_EXAM_TYPE,
+                ))
+                conn.commit()
+                return
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if attempt == 1 and getattr(conn, "closed", False):
+                    continue      # finally 会把这条死连接归还（池会丢弃它）
+                raise
+            finally:
+                conn.close()
 
     def load_drafts(self, prefix: str, exam_type=None, user_id=None) -> list:
         uid = self._uid(user_id)

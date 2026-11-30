@@ -286,7 +286,7 @@ Supabase 项目（= 一个 PostgreSQL 实例）
 |---|---|
 | **新 schema 默认不在 `Exposed schemas` 里** | Supabase 的 Data API 默认只暴露 `public` / `graphql_public`，所以 `psych_exm` **根本不会出现在 Data API 上** —— 你另一个应用的 anon key 触不到我们的表。这比「靠 RLS 兜底」硬一个量级。**前提：别把它加进 Exposed schemas。** |
 | **建表脚本必须【整段一次性执行】** | 脚本靠内部的 `set search_path` 把裸表名解析到 `psych_exm`。逐条选中执行 = 每条语句独立会话 = `search_path` 丢失 → 表被建到 `public` 里污染另一个应用。脚本已加断言：`search_path` 没生效就**立刻报错中止**，绝不静默建错地方。 |
-| **资源是项目级共用的，无法隔离** | 500 MB 存储、**15 个数据库连接**、CPU/内存、备份策略、暂停策略都是整个实例共享的。连接数是最需要留意的：我们的连接池上限默认 **15**，可用 `EXMSYS_DB_POOL_MAX` 调小（见下）。 |
+| **资源是项目级共用的，无法隔离** | 500 MB 存储、**15 个数据库连接**、CPU/内存、备份策略、暂停策略都是整个实例共享的。连接数是最需要留意的：我们的连接池**统一封顶 6**（生产只跑云端一个进程，理由见 2C.3），可用 `EXMSYS_DB_POOL_MAX` 调整。 |
 
 ### 2C.2 操作：与本文件其他章节只有 3 处不同
 
@@ -323,14 +323,31 @@ python deploy/supabase/02_import_sqlite_to_supabase.py --mode replace
 
 ### 2C.3 连接数怎么分配（重要）
 
-整个实例共 **15 个连接**（Supabase 免费版上限），两个应用共享：
+免费版 Supabase **Session pooler（端口 5432）的客户端上限 = pool size，默认 15**。
 
-| 值 | 何时用 |
+> 不要换成 Transaction pooler（6543，有 200 个客户端名额）：本应用依赖连接级的
+> `SET search_path TO "psych_exm"`，事务池会跨客户端复用后端连接，`search_path`
+> 会被打乱 —— 表名可能解析到别人的 schema。Session 模式是硬要求。
+
+连接池上限**统一取 6**，不按环境区分（生产只有云端一个进程）：
+
+| 用途 | 连接上限 |
 |---|---|
-| `EXMSYS_DB_POOL_MAX=4` | 另一个应用连接用得比较多时，给这边压小 |
-| `EXMSYS_DB_POOL_MAX=15`（默认） | 另一个应用基本不占连接，或只在这条线上跑考试系统 |
+| 云端 Streamlit Cloud（生产，唯一常驻进程） | **6** |
+| 同实例另一个应用 + psql / Navicat 等工具 | 最多 9（不归本项目管） |
+| **合计** | **≤ 15** |
 
-设置方式：写进 `.env`，或在 `启动Supabase模式.bat` 所在终端里 `set EXMSYS_DB_POOL_MAX=4`。
+单进程 6 条连接，按一次往返 ~120ms 算约 50 QPS，对本题库应用是数量级上的富余；
+池是惰性扩容的（`ThreadedConnectionPool(1, 6)`，平时只占 1 条）。池满时 `PgPool` 会等
+200ms 重试最多 3 次，而不是立刻抛 `PoolError` 让用户看红屏。
+
+开发期如果本地再起一个进程（`start.bat` / `启动Supabase模式.bat` 同样读 `secrets.toml`、
+连的是同一个库），6 + 6 = 12 仍在 15 以内。但这只是调试便利，不是运行形态 ——
+**部署配置只需要关心云端那 6 条**。
+
+临时调整仍可用 `EXMSYS_DB_POOL_MAX`：写进 `.env`，或在启动终端 `set EXMSYS_DB_POOL_MAX=2`。
+但**不建议按环境设不同值** —— 多进程共存时，总额度才是硬约束，按环境分只会让
+「谁占了谁的额度」变得不可预测。
 池是**惰性扩容**的（只有真正并发才会占满），所以「上限」不等于「常驻占用」。
 
 ### 2C.4 想换 schema 名 / 回到 public
@@ -644,7 +661,7 @@ url = "postgresql://postgres.abcdefghijklmn:你的密码@aws-0-ap-southeast-1.po
 | 事项 | 说明 |
 |---|---|
 | **必须用 Session pooler** | Streamlit Cloud 出网是 IPv4，直连地址（IPv6-only）连不上 |
-| **连接池上限** | 免费版 Session pooler 总连接上限是 **15**。程序已用连接池（默认封顶 **15**，可用 `EXMSYS_DB_POOL_MAX` 调小）+ 空闲探活 + 归还前回滚，正常使用不会打爆。**如果同一实例上还跑着别的应用，这几个连接是两个应用共享的** —— 建议调小到 4~8，见 [2C.3](#2c-同一实例跑两个应用schema-隔离) |
+| **连接池上限** | 免费版 **Session pooler 的客户端上限 = pool size，默认 15**（端口 5432；6543 的 200 名额不适用，见 2C.3）。生产只有云端一个进程，程序**统一封顶 6**，留 9 条给同实例另一个应用与管理工具。池满时 `PgPool` 会等 200ms 重试最多 3 次，不再直接红屏 |
 
 ---
 
@@ -656,9 +673,9 @@ url = "postgresql://postgres.abcdefghijklmn:你的密码@aws-0-ap-southeast-1.po
 | 换数据库密码 | 云端控制台重置密码 → 同步改本地 `secrets.toml` 和云端 Secrets |
 | **数据备份** | **Supabase**：每日自动备份，免费版保留 7 天。<br>**Neon**：免费版有 1 个手动快照 + 6 小时内的即时恢复；**免费版没有自动定时备份**，重要节点请手动建快照，本地再留一份 `data/exmsys.db`。<br>**Aiven**：免费版**不含自动备份**（Developer 档起才有），需自己导出。<br>系统设置里的「立即备份」按钮在云端模式会提示这一点，不会再假装备份本地文件 |
 | **实例被暂停 / 关机** | **Supabase**：闲置 7 天暂停，控制台点 `Restore`。<br>**Neon**：闲置 5 分钟挂起计算，**下次连接自动唤醒，无需干预**。<br>**Aiven**：长期闲置关机，**需去控制台手动开机** |
-| 本地继续开发 | 照旧用 `start.bat`（8511 端口，本机 SQLite）。想连云端就用 `启动Supabase模式.bat`（8512 端口） |
+| 本地继续开发 | ⚠️ `start.bat`（8511）与 `启动Supabase模式.bat`（8512）**读的是同一份 `.streamlit/secrets.toml`，两者都连云端库**。想跑真正的本地 SQLite，必须显式 `set EXMSYS_DB_MODE=sqlite`（或设 `EXMSYS_DATA_DIR`），否则不要以为 8511 是本地库 |
 | 数据量增长 | 免费额度：Supabase 500 MB / Neon 1 GB / Aiven 1 GB。当前库 **10 MB**，都很宽裕 |
-| 连接数 | 应用已用连接池，默认封顶 **15**（可用 `EXMSYS_DB_POOL_MAX` 调小）。**同一实例跑多个应用时，这几个连接是所有应用共享的** —— 建议压到 4~8，别同时开一堆 Navicat / psql 把额度占满 |
+| 连接数 | 应用已用连接池，**统一封顶 6**（可用 `EXMSYS_DB_POOL_MAX` 调整）。**同一实例的 15 条 Session 客户端名额是所有进程共享的** —— 别同时开一堆 Navicat / psql 把额度占满 |
 
 ---
 
@@ -745,9 +762,19 @@ PostgresDataAccess(SQLiteDataAccess)      ← 继承全部业务逻辑，SQL 一
 
 ### 10.3 连接池
 
-`PgPool`：`ThreadedConnectionPool(1, 15)`（上限可用 `EXMSYS_DB_POOL_MAX` 调小）
-+ 空闲超 60 秒的连接在取出时探活一次（云数据库会掐掉长时间空闲的 TCP），
-归还前强制 `rollback`（避免带着未结束事务的连接回到池里）。
+`PgPool`：`ThreadedConnectionPool(1, 6)`（Session pooler 15 条客户端名额，生产只跑云端一个进程；可用 `EXMSYS_DB_POOL_MAX` 调整）
+
+**取连接时三层体检**：① 取出即 `closed` → 丢弃换新；② 空闲超 **30 秒**（原 60 秒 —— NAT/CGNAT
+的映射表项常在 60~120 秒被回收，60 秒会留下半个窗口的盲区）→ `SELECT 1` 探活，失败丢弃换新；
+③ 连续 3 次都拿不到可用连接才抛异常。
+
+**归还时坏连接直接丢弃**：连接已关闭、或 `rollback()` 都失败 → `putconn(conn, close=True)`，
+**绝不放回池**。旧实现失败后照样回池，死连接留在队列里被反复借出，下次第一次执行必报
+`InterfaceError: connection already closed`。空闲计时用 `time.time()`（wall clock）而不是
+`time.monotonic()`：Windows 合盖休眠后 monotonic 不累计休眠时间，会把「断了 20 分钟」
+误判成「只空闲 30 秒」而跳过探活。`PgConnection.rollback()` 对已关闭/已归还的连接静默返回，
+避免次生异常把真正的 `OperationalError` 盖住。
+
 按 `(DSN, schema)` 分池 —— 同进程连不同实例/不同 schema 时不会串。
 
 ### 10.3.1 目标 schema（同一实例多应用隔离）
@@ -791,4 +818,4 @@ PostgresDataAccess(SQLiteDataAccess)      ← 继承全部业务逻辑，SQL 一
 | 应用不自动建表（含不自动建 schema） | Postgres 建表要顺带处理唯一索引、identity 序列、RLS 等配置，散在启动路径里不可审计。集中在 `01_schema.sql` 里，可复核、可幂等重跑 |
 | 不走 Supabase REST / Data API | 走直连 SQL 更快、更可控，且不需要处理 RLS 策略；独立 schema 本身也不在 Exposed schemas 里，Data API 根本触不到 |
 | schema 名不做转义而直接白名单拒绝 | 转义规则容易漏；白名单只有一条正则，漏不掉，且报错信息能直接指向配置项 |
-| 没做连接级重试 | 靠连接池的空闲探活覆盖了最常见的中断场景；再复杂的重试需要引入幂等设计，当前收益不划算 |
+| 没做通用的连接级重试 | 只在 `save_draft` 上做了「换一条连接重试一次」（upsert 幂等，且失败发生在提交前）；其它写操作一旦失败就该让用户看见，不静默重试。常见的中断场景由 `acquire` 的三层体检覆盖 |

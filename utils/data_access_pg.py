@@ -329,11 +329,19 @@ def as_multirow_insert(sql: str):
 # 连接池
 # ==========================================================
 
-# 免费版 Supabase 的 Session pooler 总连接上限是 15。
-# 注意：如果同一个云实例上还跑着别的应用，这 15 个连接是**两个应用共享**的，
-# 因此上限做成可配置（EXMSYS_DB_POOL_MAX），撞上限时不用改代码就能调小。
-# 池是惰性扩容的（ThreadedConnectionPool(1, N)），只有真的并发上来才会占用到 N。
-DEFAULT_POOL_MAX = 15
+# 免费版 Supabase 的 **Session pooler（端口 5432）客户端上限 = pool size，默认 15**。
+# Transaction pooler（6543）虽然有 200 个客户端名额，但本应用依赖连接级的
+# `SET search_path`，在事务池里会被连接复用打乱，所以必须留在 Session 模式。
+#
+# 统一取 6（不按云端/本地分环境，用户 2026-11-30 明确要求）：
+#   · 生产只跑云端 Streamlit Cloud **一个进程**（本地只用于开发调试）；
+#   · 同一实例的 15 条客户端名额还要分给另一个应用（占 public schema）和
+#     psql/Navicat 等工具 → 6 + 6~7 + 1~2 仍在 15 以内；
+#   · 单进程 6 条连接，按一次往返 ~120ms 算约 50 QPS，对本题库应用是数量级上的富余；
+#   · 开发期本地再起一个进程也只是 6 + 6 = 12，不会撞上限；
+#   · 池是惰性扩容的（ThreadedConnectionPool(1, N)），平时只占 1 条。
+# 撞上限时仍可用 EXMSYS_DB_POOL_MAX 临时调小，不用改代码。
+DEFAULT_POOL_MAX = 6
 
 
 def _pool_max() -> int:
@@ -349,7 +357,12 @@ def _pool_max() -> int:
 
 
 # 空闲超过这么久，取出时先探活（云数据库会掐掉长时间空闲的 TCP）
-IDLE_PROBE_SECONDS = 60
+# 30 秒而非 60 秒：客户端到首尔 Session pooler 之间要过家用路由 NAT 和运营商
+# CGNAT，两者的映射表项常在 60~120 秒就被回收；阈值 60 会留出半个窗口的盲区，
+# 其间取出的连接「客户端以为活着、服务端已经丢了」，第一次 execute 必抛
+# InterfaceError。代价只是「空闲超过 30 秒后第一次取连接多一次 SELECT 1」，约 1 个 RTT。
+# 池是惰性扩容的、平时只占 1 条，所以这个代价基本只落在「走开一阵回来」的第一下。
+IDLE_PROBE_SECONDS = 30
 
 CONNECT_KW = dict(
     connect_timeout=15,
@@ -395,6 +408,26 @@ class PgPool:
             cur.close()
         conn.commit()
 
+    def _discard(self, conn):
+        """把一条坏连接彻底丢掉，**绝不放回池里**。
+
+        🩸 为什么必须 `close=True`：psycopg2 的 `putconn(conn)` 默认只是把连接
+        放回队列，一条已被服务端掐断的连接下次照样会被借出来，第一次 execute
+        必抛 `InterfaceError: connection already closed`（线上就是这个表现）。
+        `close=True` 让它真正关闭并从池中移除，池会按需新建一条干净的。
+        """
+        self._configured.pop(id(conn), None)
+        with self._lock:
+            self._idle_since.pop(id(conn), None)
+        try:
+            self._pool.putconn(conn, close=True)
+        except Exception:
+            # 池本身已经关掉（进程退出/重建池）时 putconn 会抛，兜底直接关连接
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _ensure_configured(self, conn):
         """确保这条物理连接已设好 search_path；失败则丢弃并换一条新的重试一次"""
         if id(conn) in self._configured:
@@ -408,48 +441,95 @@ class PgPool:
                 if attempt == 2:
                     raise
                 # 这条连接不可用（可能已被服务端关掉）：丢掉换一条
-                try:
-                    self._pool.putconn(conn, close=True)
-                except Exception:
-                    pass
-                self._configured.pop(id(conn), None)
-                conn = self._pool.getconn()
+                self._discard(conn)
+                # 用 _getconn_wait 而不是裸 getconn：池满时裸 getconn 会直接抛
+                conn = self._getconn_wait()
         return conn
 
-    def acquire(self):
-        conn = self._pool.getconn()
-        with self._lock:
-            t = self._idle_since.pop(id(conn), None)
-        if t is not None and (time.monotonic() - t) > IDLE_PROBE_SECONDS:
+    def _getconn_wait(self, attempts=3, delay=0.2):
+        """从池里取连接；池满时短暂等待重试，而不是立刻抛异常。
+
+        🩸 为什么必须重试：psycopg2 的 `ThreadedConnectionPool.getconn()` 在达到
+        maxconn 时**直接 raise PoolError("connection pool exhausted")，不排队、不等待**。
+        Streamlit 是多 session 多线程，几个用户同时提交、或本机调试进程占着连接时
+        就会撞上；200ms 量级的重试足以吃掉这种瞬时峰值，比让用户看到红屏划算得多。
+
+        ⚠️ 只对 "exhausted" 重试：同一线程嵌套取连接抛的是
+        "connection already in use"（说明代码里有一层 DAO 调另一层 DAO），
+        重试无用且会把这个真实缺陷掩盖掉，所以原样抛出。
+        """
+        last = None
+        for i in range(attempts):
             try:
-                if conn.closed:
-                    raise psycopg2.OperationalError("连接已被服务端关闭")
-                cur = conn.cursor()
-                try:
-                    cur.execute("SELECT 1")
-                finally:
-                    cur.close()
-                conn.rollback()
-            except Exception:
-                # 探活失败：丢掉这条，换一条新的
-                try:
-                    self._pool.putconn(conn, close=True)
-                except Exception:
-                    pass
-                self._configured.pop(id(conn), None)
-                conn = self._pool.getconn()
-        # 新建的连接（含探活失败后换的那条）需要补上 search_path
-        return self._ensure_configured(conn)
+                return self._pool.getconn()
+            except _pgpool.PoolError as e:
+                if "exhausted" not in str(e):
+                    raise
+                last = e
+                if i < attempts - 1:
+                    time.sleep(delay)
+        raise last
+
+    def acquire(self):
+        """取一条可用连接（三层拦截陈旧连接）。
+
+        🩸 背景：客户端「以为活着」的连接，服务端可能早已回收 —— 隔着 NAT/CGNAT
+        时尤其常见，且客户端不可能提前知道。所以只能在取用这个时刻体检：
+          ① 取出来就 `closed`（上一次失败已把它标死）→ 丢弃换一条；
+          ② 空闲超过 IDLE_PROBE_SECONDS → `SELECT 1` 探活，失败就丢弃换一条；
+          ③ 换来的连接补 `SET search_path`（`_ensure_configured` 自带再换一次）。
+        三次都拿不到可用连接才抛 —— 那时是真连不上库，报错才有意义。
+        """
+        last = None
+        for _ in range(3):
+            conn = self._getconn_wait()
+            with self._lock:
+                t = self._idle_since.pop(id(conn), None)
+            if conn.closed:
+                self._discard(conn)
+                last = psycopg2.InterfaceError("连接已被服务端关闭")
+                continue
+            if t is not None:
+                # 用 wall clock 算空闲时长，**不用** time.monotonic()：Windows 合盖
+                # 休眠后 monotonic 不累计休眠时间，实际断了 20 分钟也可能被判成
+                # 「只空闲 30 秒」而跳过探活。elapsed < 0 说明系统时钟被回拨过，
+                # 同样不能信 → 一律当作需要探活。
+                elapsed = time.time() - t
+                if elapsed < 0 or elapsed > IDLE_PROBE_SECONDS:
+                    try:
+                        cur = conn.cursor()
+                        try:
+                            cur.execute("SELECT 1")
+                        finally:
+                            cur.close()
+                        conn.rollback()
+                    except Exception as e:
+                        last = e
+                        self._discard(conn)
+                        continue
+            return self._ensure_configured(conn)
+        raise last or psycopg2.OperationalError("无法从连接池取得可用连接")
 
     def release(self, conn):
+        """归还连接。**坏连接直接丢弃，不放回池。**
+
+        🩸 这是「陈旧连接反复复用」的源头：旧实现在回滚失败（连接已 broken）后
+        仍然 `putconn(conn)`，这条死连接留在队列里，下次被借出来必然报错。
+        """
+        broken = False
         try:
-            if not conn.closed and \
-                    conn.info.transaction_status != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
+            if conn.closed:
+                broken = True
+            elif conn.info.transaction_status != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
                 conn.rollback()
         except Exception:
-            pass
+            # 连 rollback 都失败 → 连接已不可用，绝不能回池
+            broken = True
+        if broken:
+            self._discard(conn)
+            return
         with self._lock:
-            self._idle_since[id(conn)] = time.monotonic()
+            self._idle_since[id(conn)] = time.time()
         try:
             self._pool.putconn(conn)
         except Exception:
@@ -651,6 +731,18 @@ class PgConnection:
         self._conn.commit()
 
     def rollback(self):
+        """回滚当前事务；连接已关闭/已归还时**静默返回**。
+
+        🩸 这个保护不是为了"少报错"，而是为了**别把真因盖掉**：
+        DAO 里统一写成 `except Exception: conn.rollback(); raise`，
+        当底层连接已被服务端掐断时，`execute` 抛的 `OperationalError`
+        会先进 except，紧接着 `rollback()` 又抛 `InterfaceError`
+        （connection already closed）——后者直接取代前者冒泡，
+        用户和日志里就只剩一句 "connection already closed"，根本没法定位。
+        另外归还之后再 rollback，动到的是**别人刚借走的同一条物理连接**。
+        """
+        if self._released or self._conn.closed:
+            return
         self._conn.rollback()
 
     @property
