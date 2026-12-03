@@ -448,7 +448,7 @@ class DataAccess:
         raise NotImplementedError
 
     # ---- 案例题 ----
-    def load_case_studies(self, exam_type=None, user_id=None) -> list:
+    def load_case_studies(self, exam_type=None, user_id=None, subject_key=None) -> list:
         raise NotImplementedError
 
     def save_case_studies(self, case_studies: list, owner_id=None) -> None:
@@ -717,10 +717,16 @@ class SQLiteDataAccess(DataAccess):
                     title TEXT,
                     background_id TEXT NOT NULL DEFAULT '',
                     question_count INTEGER DEFAULT 0,
-                    exam_type TEXT
+                    exam_type TEXT,
+                    subject_key TEXT NOT NULL DEFAULT ''
                 )
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_case_studies_owner ON case_studies(owner_id)")
+            # 存量库幂等迁移：老库建表时没有 subject_key（方案 B，2026-12-03）
+            cur.execute("PRAGMA table_info(case_studies)")
+            if "subject_key" not in {row[1] for row in cur.fetchall()}:
+                cur.execute("ALTER TABLE case_studies ADD COLUMN subject_key TEXT NOT NULL DEFAULT ''")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_case_studies_subject ON case_studies(subject_key)")
 
             # ---- 存量旧库守卫 ----
             # 若拿到的是改造前的旧库（questions 没有 owner_id / 还是 config 表），
@@ -1402,8 +1408,8 @@ class SQLiteDataAccess(DataAccess):
 
     # ---------- 案例题 ----------
 
-    def load_case_studies(self, exam_type=None, user_id=None) -> list:
-        """加载用户可见案例（case_studies 表）"""
+    def load_case_studies(self, exam_type=None, user_id=None, subject_key=None) -> list:
+        """加载用户可见案例；subject_key 不为 None 时按科目 SQL 过滤（初级双科用）"""
         uid = self._uid(user_id)
         conn = self._get_conn()
         try:
@@ -1413,6 +1419,9 @@ class SQLiteDataAccess(DataAccess):
             if exam_type:
                 sql += " AND exam_type = ?"
                 params.append(exam_type)
+            if subject_key is not None:
+                sql += " AND subject_key = ?"
+                params.append(subject_key)
             sql += " ORDER BY id"
             cur.execute(sql, tuple(params))
             return [dict(row) for row in cur.fetchall()]
@@ -1432,8 +1441,8 @@ class SQLiteDataAccess(DataAccess):
             for cs in case_studies:
                 cur.execute("""
                     INSERT OR REPLACE INTO case_studies
-                    (id, owner_id, title, background_id, question_count, exam_type)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    (id, owner_id, title, background_id, question_count, exam_type, subject_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, (
                     cs.get("case_id", cs.get("id", "")),
                     owner,
@@ -1441,6 +1450,7 @@ class SQLiteDataAccess(DataAccess):
                     cs.get("background_id", ""),
                     cs.get("question_count", 0),
                     cs.get("exam_type") or DEFAULT_EXAM_TYPE,
+                    cs.get("subject_key", ""),
                 ))
             conn.commit()
         except Exception:

@@ -943,11 +943,17 @@ if "_data_version" not in st.session_state:
 # ============================
 
 # 模拟考试"进行中"的状态值（对应 MOCK_EXAM_CONFIG 的科目 key）
-_MOCK_ACTIVE_STATES = ("psychology", "counseling", "junior_psychology")
+_MOCK_ACTIVE_STATES = (
+    "psychology", "counseling",
+    "junior_psychology",  # legacy：旧初级单科模型，仅兼容历史状态
+    "junior_basic", "junior_skill",
+)
 _MOCK_SUBJECT_LABELS = {
     "psychology": "心理学综合",
     "counseling": "咨询实务",
     "junior_psychology": "心理学综合",
+    "junior_basic": "基础知识",
+    "junior_skill": "操作技能",
 }
 
 

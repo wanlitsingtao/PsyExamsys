@@ -1,8 +1,13 @@
 """
 模拟考试系统 - 实际考试模型（固定规则，不可配置）
-两科独立计时、独立提交：
+心理学会咨询师四级（两科独立计时、独立提交）：
   1. 心理学综合（上午）：150单选×0.4 + 50多选×0.6 + 50判断×0.2 = 120分钟
   2. 咨询实务（下午）：140单选×0.4 + 60多选×0.6 + 10案例题（不定项）×0.8 = 120分钟
+心理协会咨询师初级（2026-12 按真实试卷，两科独立、任选一科开考）：
+  1. 基础知识（95 题）：75单选×1 + 15多选×1 + 案例5问×2 = 120分钟
+  2. 操作技能（90 题）：50单选×1 + 30多选×1 + 案例10问×2 = 120分钟
+  多选漏选得 0.5 分；案例题（不定项）漏选/错选均 0 分。
+  案例题尚未导入时，满分按实际卷面动态计算，导入后自动补齐 100 分。
 """
 import streamlit as st
 import time
@@ -54,6 +59,14 @@ def show_mock_exam():
         _show_exam_subject("junior_psychology")
     elif st.session_state.mock_state == "junior_psychology_finished":
         _show_subject_result("junior_psychology")
+    elif st.session_state.mock_state == "junior_basic":
+        _show_exam_subject("junior_basic")
+    elif st.session_state.mock_state == "junior_basic_finished":
+        _show_subject_result("junior_basic")
+    elif st.session_state.mock_state == "junior_skill":
+        _show_exam_subject("junior_skill")
+    elif st.session_state.mock_state == "junior_skill_finished":
+        _show_subject_result("junior_skill")
     elif st.session_state.mock_state == "all_finished":
         _show_final_result()
 
@@ -78,6 +91,8 @@ def _show_mock_start():
             "psychology": "心理学综合",
             "counseling": "咨询实务",
             "junior_psychology": "心理学综合",
+            "junior_basic": "基础知识",
+            "junior_skill": "操作技能",
         }
         for draft in mock_drafts:
             d_id = draft.get("draft_id", "")
@@ -101,20 +116,52 @@ def _show_mock_start():
 
 
 def _show_mock_start_junior():
-    """心理协会咨询师初级 — 单科制模拟考试开始界面"""
-    jcfg = MOCK_EXAM_CONFIG["junior_psychology"]
-
+    """心理协会咨询师初级 — 双科制开始界面（两科独立、任选一科）"""
+    _et = st.session_state.get("exam_type", "心理协会咨询师初级")
     st.markdown("### 🚀 心理协会咨询师初级 — 模拟考试")
+    st.markdown("两科**独立计时、独立交卷**，可任选一科开始；每科满分 100 分、120 分钟。")
 
-    j_total = jcfg["single_count"] + jcfg["multi_count"]
-    j_max = jcfg["single_count"] * jcfg["single_score"] + jcfg["multi_count"] * jcfg["multi_score"]
-    st.markdown(f"**📘 {jcfg['name']}**　共 **{j_total}** 题 | 满分 **{j_max:.0f}** 分 | 时间 **{jcfg['time_minutes']}** 分钟")
-    st.markdown(f"- 单选题 {jcfg['single_count']} 题（每题 {jcfg['single_score']} 分）")
-    st.markdown(f"- 多选题 {jcfg['multi_count']} 题（每题 {jcfg['multi_score']} 分）")
-    st.markdown(f"- 出题顺序：**单选题 → 多选题**")
+    # 案例题是否已导入：按本科 subject_key 分别判断（两科各自独立提示）
+    def _cases_ready(key):
+        try:
+            return bool([cs for cs in load_case_studies(exam_type=_et, subject_key=key)
+                         if get_case_sub_questions(cs["id"])])
+        except Exception:
+            return False
+
+    cols = st.columns(2)
+    for col, key in zip(cols, ("junior_basic", "junior_skill")):
+        cfg = MOCK_EXAM_CONFIG[key]
+        with col:
+            icon = "📘" if key == "junior_basic" else "📗"
+            st.markdown(f"#### {icon} 初级 - {cfg['name']}")
+            total_q = cfg["single_count"] + cfg["multi_count"] + cfg["indefinite_count"]
+            full_score = (cfg["single_count"] * cfg["single_score"]
+                          + cfg["multi_count"] * cfg["multi_score"]
+                          + cfg["indefinite_count"] * cfg["indefinite_score"])
+            st.markdown(f"- 总题数 **{total_q}** 道 | 满分 **{full_score:.0f}** 分 | **{cfg['time_minutes']}** 分钟")
+            st.markdown(f"- 单选 {cfg['single_count']} 题（每题 {cfg['single_score']} 分）")
+            st.markdown(f"- 多选 {cfg['multi_count']} 题（每题 {cfg['multi_score']} 分）")
+            st.markdown(f"- 案例题 {cfg['case_count']} 道（{cfg['indefinite_count']} 小问，每问 {cfg['indefinite_score']} 分）")
+            _case_from = cfg["single_count"] + cfg["multi_count"] + 1
+            st.markdown(f"- 题号：单选 1–{cfg['single_count']}，多选 {cfg['single_count'] + 1}–{_case_from - 1}，案例 {_case_from}–{total_q}")
+            st.markdown(f"- 知识模块：{'、'.join(cfg['categories'])}")
+            if not _cases_ready(key):
+                actual_q = cfg["single_count"] + cfg["multi_count"]
+                actual_score = cfg["single_count"] * cfg["single_score"] + cfg["multi_count"] * cfg["multi_score"]
+                st.info(f"📌 案例题尚未导入，本次实际 **{actual_q}** 题 / 满分 **{actual_score:.0f}** 分；导入后自动补齐。")
+            st.markdown("---")
+            if st.button(f"开始{cfg['name']}", key=f"start_{key}", use_container_width=True, type="primary"):
+                _start_subject(key)
+
+    st.markdown("### 📋 考试规则")
+    st.markdown("- 单选题：答对得 1 分；答错、不选得 0 分")
+    st.markdown("- 多选题：答对得 1 分；**漏选得 0.5 分**；错选、多选、不选得 0 分")
+    st.markdown("- 案例分析（不定项）：答对得 2 分；漏选、错选、多选、不选得 0 分")
+    st.markdown("- 出题顺序：**单选题 → 多选题 → 案例题**")
+    st.markdown("- 两科独立计时、独立提交，任选一科开考")
+    st.markdown("- 未答题目视为错误；答错自动计入错题本")
     st.markdown("---")
-    if st.button("📘 开始心理学综合", use_container_width=True, type="primary", key="start_junior_psy"):
-        _start_subject("junior_psychology")
 
 
 def _show_mock_start_four():
@@ -193,9 +240,14 @@ def _start_subject(subject_key):
     cfg = MOCK_EXAM_CONFIG[subject_key]
     session_id = str(uuid.uuid4())[:8]
 
-    # 根据科目映射到超类过滤题目，再按优先级抽取（与专项训练完全一致）
-    if subject_key == "junior_psychology":
-        # 初级：不按超类过滤，使用当前题库全部题目（已由 app.py 按 exam_type 过滤）
+    # 根据科目映射到题源，再按优先级抽取（与专项训练完全一致）
+    if subject_key in ("junior_basic", "junior_skill"):
+        # 初级双科：按各自知识模块过滤，避免两科互相串题
+        allowed = set(MOCK_EXAM_CONFIG[subject_key].get("categories", []))
+        filtered = [q for q in st.session_state.questions
+                    if q.get("category", "") in allowed]
+    elif subject_key == "junior_psychology":
+        # legacy 单科：不按超类过滤，使用当前题库全部题目
         filtered = list(st.session_state.questions)
     else:
         super_category_map = {"psychology": "心理学综合", "counseling": "咨询实务"}
@@ -212,9 +264,12 @@ def _start_subject(subject_key):
     case_subs_selected = []  # 被选中的案例子题列表
     if indefinite_count > 0:
         _et = st.session_state.get("exam_type", "心理学会咨询师四级")
+        # 初级双科：按 subject_key 直接 SQL 过滤案例，避免两科案例串题。
+        # 四级/三级案例没有科目（subject_key 均为空），传 None 表示不过滤。
+        _subject_key = subject_key if subject_key in ("junior_basic", "junior_skill") else None
         # 过滤掉没有子题的脏案例背景记录
         cases = [
-            cs for cs in load_case_studies(exam_type=_et)
+            cs for cs in load_case_studies(exam_type=_et, subject_key=_subject_key)
             if get_case_sub_questions(cs["id"])
         ]
         if cases:
@@ -253,9 +308,14 @@ def _start_subject(subject_key):
         stats=_stats,
     )
 
-    # 案例题子题追加到试卷末尾
+    # 案例题子题追加到试卷末尾（严格裁剪到配置题数）
+    # 案例按「案例单位」随机选取，累计子题可能超过 indefinite_count
+    # （如 6+5=11 而目标 10）。裁到恰好配置数，保证卷面 95/90 题口径，
+    # 避免多出案例小问拉高动态满分。
     if case_subs_selected:
-        selected.extend(case_subs_selected)
+        selected.extend(case_subs_selected[:indefinite_count])
+    # 案例题尚未导入时留标记（满分按实际卷面动态计算，见 _finish_subject）
+    st.session_state.mock_case_missing = bool(indefinite_count > 0 and not case_subs_selected)
 
     # 计算各题型边界
     single_end = sum(1 for q in selected if q["type"] == "single")
@@ -747,6 +807,20 @@ def _elapsed_seconds(cfg, end_time, now, paused_at=None, remaining_at_pause=None
     return max(0.0, total - float(remaining))
 
 
+def _question_full_score(q, cfg):
+    """按题型返回该题满分（用于动态满分计算）"""
+    t = q["type"]
+    if t == "single":
+        return cfg["single_score"]
+    if t == "multi":
+        return cfg["multi_score"]
+    if t == "judge":
+        return cfg["judge_score"]
+    if t in ("案例题", "indefinite"):
+        return cfg.get("indefinite_score", 0)
+    return 0
+
+
 def _finish_subject(subject_key):
     """结束某一科考试，计算成绩"""
     cfg = MOCK_EXAM_CONFIG[subject_key]
@@ -770,6 +844,8 @@ def _finish_subject(subject_key):
     correct_qids = []      # 收集答对的 qid
     answer_records = []    # 收集答题记录
     uncertain_map = {}     # 答题者自评不确定性 {qid: bool}
+    # 初级「多选漏选得 0.5 分」；四级配置没有此键 -> 行为完全不变
+    partial_score = cfg.get("multi_partial_score", 0)
 
     for qi, q in enumerate(eq):
         qid = q["id"]
@@ -777,6 +853,9 @@ def _finish_subject(subject_key):
         is_answered = user_ans != ""  # 是否实际作答
         is_uncertain = qid in st.session_state.mock_uncertain
 
+        # 必须在分支前初始化：未作答时 details 也会引用该字段
+        # （v3 只写在 else 分支，留空题交卷会抛 UnboundLocalError）
+        partial_credit = False
         if not is_answered:
             # 未作答：不计分，不计入错题/统计
             is_correct = False
@@ -793,20 +872,22 @@ def _finish_subject(subject_key):
 
             is_correct = check_answer(q["type"], user_ans, effective_answer)
             score = 0
+            partial_credit = False
             if is_correct:
-                if q["type"] == "single":
-                    score = cfg["single_score"]
-                elif q["type"] == "multi":
-                    score = cfg["multi_score"]
-                elif q["type"] == "judge":
-                    score = cfg["judge_score"]
-                elif q["type"] in ("案例题", "indefinite"):
-                    score = cfg["indefinite_score"]
+                score = _question_full_score(q, cfg)
                 correct_count += 1
-                total_score += score
                 correct_qids.append(qid)
             else:
+                # 纯漏选：所选是正确答案的真子集且没有错选 -> 得部分分。
+                # 仍按「答错」处理（不计正确数、进错题本），只有得分不同。
+                if q["type"] == "multi" and partial_score:
+                    _u = set(str(user_ans).strip().upper().replace(" ", ""))
+                    _c = set(str(effective_answer).strip().upper().replace(" ", ""))
+                    if _u and _u < _c:
+                        score = partial_score
+                        partial_credit = True
                 wrong_qids.append((qid, user_ans))
+            total_score += score
 
         uncertain_map[qid] = is_uncertain
 
@@ -830,6 +911,7 @@ def _finish_subject(subject_key):
             "correct_answer": q["answer"],
             "is_correct": is_correct,
             "score": score,
+            "partial": partial_credit,
             "category": q.get("category", infer_category(q.get("source_file", ""))),
         })
 
@@ -849,13 +931,16 @@ def _finish_subject(subject_key):
         if d["is_correct"]:
             cat_stats[cat]["correct"] += 1
 
-    # 计算满分
-    max_score = (
-        cfg["single_count"] * cfg["single_score"]
-        + cfg["multi_count"] * cfg["multi_score"]
-        + cfg["judge_count"] * cfg["judge_score"]
-        + cfg.get("indefinite_count", 0) * cfg.get("indefinite_score", 0)
-    )
+    # 计算满分：初级案例题未导入时按实际卷面算，避免「满分 100 但全对只有 90」
+    if cfg.get("dynamic_max_score"):
+        max_score = sum(_question_full_score(q, cfg) for q in eq)
+    else:
+        max_score = (
+            cfg["single_count"] * cfg["single_score"]
+            + cfg["multi_count"] * cfg["multi_score"]
+            + cfg["judge_count"] * cfg["judge_score"]
+            + cfg.get("indefinite_count", 0) * cfg.get("indefinite_score", 0)
+        )
 
     result = {
         "total": total_q,
@@ -909,6 +994,10 @@ def _finish_subject(subject_key):
         _exam_type, _updated_stats, user_id=_uid)
 
     st.session_state.mock_result = result
+    if subject_key in ("junior_basic", "junior_skill"):
+        _acc = dict(st.session_state.get("mock_subject_results", {}))
+        _acc[subject_key] = result
+        st.session_state.mock_subject_results = _acc
     st.session_state.mock_state = f"{subject_key}_finished"
     st.rerun()
 
@@ -957,9 +1046,9 @@ def _show_subject_result(subject_key):
             if tp not in type_stats:
                 type_stats[tp] = {"total": 0, "correct": 0, "score": 0.0}
             type_stats[tp]["total"] += 1
+            type_stats[tp]["score"] += d["score"]
             if d["is_correct"]:
                 type_stats[tp]["correct"] += 1
-                type_stats[tp]["score"] += d["score"]
         type_names = {"single": "单选题", "multi": "多选题", "judge": "判断题", "案例题": "案例题"}
         for tp, stats in type_stats.items():
             pct = stats["correct"] / stats["total"] * 100 if stats["total"] > 0 else 0
@@ -988,7 +1077,8 @@ def _show_subject_result(subject_key):
                 correct_ans = d["correct_answer"].strip().upper()
                 options = d.get("options", {})
                 opt_keys = sorted(options.keys())
-                with st.expander(f"{wn}. [{tp_label}] {d['question'][:60]}...", expanded=expand_all):
+                _partial_tag = "（漏选 · 部分得分）" if d.get("partial") else ""
+                with st.expander(f"{wn}. [{tp_label}]{_partial_tag} {d['question'][:60]}...", expanded=expand_all):
                     st.markdown(f"**题目**: {d['question']}")
                     # 显示所有选项，用颜色标记
                     # 注意：单选/判断题 correct_ans 是单个字母（如 "A"），必须用 ==不能用 in
@@ -1048,6 +1138,15 @@ def _show_subject_result(subject_key):
             col1, col2, col3 = st.columns([1, 2, 1])
             if col2.button("📗 进入咨询实务", key="mock_go_counseling", use_container_width=True, type="primary"):
                 _start_subject("counseling")
+        elif subject_key in ("junior_basic", "junior_skill"):
+            # 初级两科独立：回首页 / 看已考科目总成绩 / 重考本科
+            c1, c2, c3 = st.columns(3)
+            if c1.button("🏠 返回首页", key="mock_junior_home", use_container_width=True):
+                _reset_mock_exam()
+            if c2.button("📊 查看总成绩", key="mock_junior_final", use_container_width=True, type="primary"):
+                _aggregate_final_result()
+            if c3.button("🔄 重考本科", key="mock_junior_retry", use_container_width=True):
+                _start_subject(subject_key)
         else:
             col1, col2, col3 = st.columns(3)
             if col2.button("🏠 查看总成绩", key="mock_view_final", use_container_width=True, type="primary"):
@@ -1061,8 +1160,13 @@ def _aggregate_final_result():
     current_result = st.session_state.mock_result
     subject_key = st.session_state.get("mock_subject", "")
 
-    if subject_key == "junior_psychology":
-        # 初级单科制：只有心理学综合一科
+    if subject_key in ("junior_basic", "junior_skill"):
+        # 初级两科独立：汇总本轮已考过的科目（最多两科）
+        results = dict(st.session_state.get("mock_subject_results", {}))
+        results[subject_key] = current_result
+        st.session_state.mock_final_results = results
+    elif subject_key == "junior_psychology":
+        # legacy 初级单科制：只有心理学综合一科
         st.session_state.mock_final_results = {
             "junior_psychology": current_result,
         }
@@ -1132,6 +1236,7 @@ def _reset_mock_exam():
         "mock_answers", "mock_start_time", "mock_end_time",
         "mock_confirm_submit", "mock_session_id", "mock_type_boundaries",
         "mock_result", "mock_prev_result", "mock_final_results",
+        "mock_subject_results", "mock_case_missing",
         "mock_stats_cache", "mock_case_backgrounds",
         "mock_marked", "mock_uncertain", "mock_draft_id",
         "mock_paused_at", "mock_remaining_at_pause", "mock_last_auto_save",

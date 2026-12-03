@@ -222,7 +222,66 @@ MOCK_EXAM_CONFIG = {
         "indefinite_count": 10,
         "indefinite_score": 0.8,
     },
-    # 心理协会咨询师初级专用（单科制）
+    # ------------------------------------------------------------------
+    # 心理协会咨询师初级（2026-12-02 按真实试卷改为「双科制」）
+    #
+    # 计分口径（考试说明）：
+    #   单选 1 分；多选答对 1 分、漏选 0.5 分、错选/多选/不选 0 分；
+    #   案例分析（不定项）答对 2 分、漏选/错选/多选/不选 0 分。
+    #   => 基础知识 75x1 + 15x1 + 5x2 = 100；操作技能 50x1 + 30x1 + 10x2 = 100。
+    #
+    # 题量口径（用户 2026-12-02 纠正）：总题数按**实际作答条目**算，案例题按小问数计：
+    #   基础知识 95 题（单选 1-75 / 多选 76-90 / 案例 91-95，1 道案例大题含 5 小问）
+    #   操作技能 90 题（单选 1-50 / 多选 51-80 / 案例 81-90，2 道案例大题含 10 小问）
+    #
+    # 字段约定：
+    #   indefinite_count = 案例**小问数**（抽题/计分/总题数口径）
+    #   case_count       = 案例**整题数**（仅用于文案说明）
+    #   categories       = 抽题只允许的知识板块（两科不能互相串题）
+    #   multi_partial_score = 多选题「纯漏选」得分（四级不设此键 = 不启用）
+    #   dynamic_max_score   = 满分按实际卷面计算；案例题暂未导入时自动降为 90/80，
+    #                         案例导入后无需改代码即恢复 100 分。
+    # ------------------------------------------------------------------
+    "junior_basic": {
+        "name": "基础知识",
+        "time_minutes": 120,
+        "single_count": 75,
+        "single_score": 1,
+        "multi_count": 15,
+        "multi_score": 1,
+        "judge_count": 0,
+        "judge_score": 0,
+        "indefinite_count": 5,       # 1 道案例题 x 5 小问（第 91-95 题）
+        "indefinite_score": 2,       # 每小问 2 分
+        "case_count": 1,
+        "categories": [
+            "基础心理学", "人格心理学", "社会心理学", "发展心理学", "积极心理学",
+            "健康心理学", "病理心理学", "心理测量学", "咨询心理学", "咨询伦理学",
+        ],
+        "multi_partial_score": 0.5,
+        "dynamic_max_score": True,
+    },
+    "junior_skill": {
+        "name": "操作技能",
+        "time_minutes": 120,
+        "single_count": 50,
+        "single_score": 1,
+        "multi_count": 30,
+        "multi_score": 1,
+        "judge_count": 0,
+        "judge_score": 0,
+        "indefinite_count": 10,      # 2 道案例题凑齐 10 小问（第 81-90 题）
+        "indefinite_score": 2,
+        "case_count": 2,
+        # 用户确认映射：心理评估技能 = 心理诊断技能；心理测验技能 = 心理测量学
+        "categories": [
+            "心理咨询技能", "心理诊断技能", "心理测量学", "咨询伦理学",
+        ],
+        "multi_partial_score": 0.5,
+        "dynamic_max_score": True,
+    },
+    # legacy：旧初级单科模型（200 单选 + 100 多选）。UI 已无入口，
+    # 仅为兼容历史草稿/历史考试记录里的 subject_key 保留；勿删（测试脚本有断言）。
     "junior_psychology": {
         "name": "心理学综合",
         "time_minutes": 120,
@@ -348,9 +407,9 @@ def get_questions_by_exam_type(exam_type):
 # 案例题管理
 # ============================
 
-def load_case_studies(exam_type=None):
-    """加载案例（可按 exam_type 过滤）"""
-    return _get_dao().load_case_studies(exam_type=exam_type)
+def load_case_studies(exam_type=None, subject_key=None):
+    """加载案例（可按 exam_type / 科目 subject_key 过滤）"""
+    return _get_dao().load_case_studies(exam_type=exam_type, subject_key=subject_key)
 
 
 def save_case_studies(case_studies, owner_id=None):
