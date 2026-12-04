@@ -21,7 +21,7 @@ from utils.data_manager import (
     load_case_studies, get_case_sub_questions, get_question_stats,
     sync_session_identity, refresh_stats_cache_after_submit,
 )
-from utils.answer_card import render_answer_card
+from utils.answer_card import render_answer_card, case_background_html
 
 _logger = logging.getLogger(__name__)
 
@@ -552,11 +552,8 @@ def _show_exam_subject(subject_key):
             bg_text = st.session_state.get("mock_case_backgrounds", {}).get(case_study_id, "")
             if bg_text:
                 with st.expander("📋 **案例背景**", expanded=True):
-                    st.markdown(
-                        f"""<div style="background:#f3e5f5;padding:14px 16px;border-radius:8px;
-                        border-left:5px solid #9c27b0;font-size:16px;line-height:1.8;">{bg_text}</div>""",
-                        unsafe_allow_html=True,
-                    )
+                    st.markdown(case_background_html(bg_text, label=False, boxed=True),
+                                unsafe_allow_html=True)
 
         # 获取本题答题统计（从缓存读取，与专项训练一致）
         q_stats = _get_cached_qstats(qid)

@@ -19,7 +19,7 @@ from utils.data_manager import (
     extract_case_questions, get_case_group_count,
     sync_session_identity, refresh_stats_cache_after_submit,
 )
-from utils.answer_card import render_answer_card
+from utils.answer_card import render_answer_card, case_background_html
 
 # 知识板块标题图标映射（指示标题含义，不用对号/警告图标）
 CATEGORY_ICONS = {
@@ -559,7 +559,7 @@ def _show_spec_running():
         case_bg = q.get("case_background", "")
         if case_bg:
             with st.expander("📋 **案例背景**", expanded=True):
-                st.markdown(case_bg)
+                st.markdown(case_background_html(case_bg, label=False), unsafe_allow_html=True)
 
         st.markdown(f"**{q['question']}**")
 
@@ -919,7 +919,9 @@ def _show_spec_result():
                     # 案例背景
                     case_bg = d.get("case_background", "")
                     if case_bg:
-                        st.markdown(f"**📋 案例背景**：{case_bg[:200]}{'...' if len(case_bg) > 200 else ''}")
+                        st.markdown(case_background_html(
+                            case_bg[:200] + ('...' if len(case_bg) > 200 else '')),
+                            unsafe_allow_html=True)
                     st.markdown(f"**题目**: {d['question']}")
                     # 显示所有选项，用颜色标记
                     options = d.get("options", {})

@@ -19,7 +19,27 @@
    filter_reset_key 与答题阶段的筛选、当前题彻底隔离；
    左栏回顾列表用 pick_review() 按同一口径挑题，做到左右联动。
 """
+import html
 import streamlit as st
+
+# 案例背景统一渲染（v2.9.21）：字号只在 app.py 的 .sx-case-bg 一处定义。
+# 11 处渲染点都走 case_background_html()，避免各页散落写 px / 忘记同步。
+def case_background_html(text, label=True, boxed=False):
+    """把案例背景文本包成统一 HTML：字号 20px、行高 1.8。
+
+    label   = True 时前面显示「📋 案例背景：」（答题页 expander 内已自带标题时传 False）
+    boxed   = True 时加紫色左边框底色（模拟考原有样式，保留）
+    text    = 纯文本，统一 html.escape，防止题库里含 < > 时破坏 HTML
+    """
+    body = html.escape(str(text or ""), quote=False).replace("\n", "<br>")
+    prefix = "<b>📋 案例背景：</b>" if label else ""
+    if boxed:
+        return (
+            f'<div class="sx-case-bg" style="background:#f3e5f5;padding:14px 16px;'
+            f'border-radius:8px;border-left:5px solid #9c27b0;">{prefix}{body}</div>'
+        )
+    return f'<div class="sx-case-bg">{prefix}{body}</div>'
+
 
 # 固定容器 key（CSS 只写一份，见 app.py 的 CARD_CSS）
 SIDE_KEY = "answer_card_side"

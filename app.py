@@ -644,6 +644,10 @@ st.markdown(f"""
        仍会占用一个 gap（约 6px）→ 用 display:none 彻底消除，不占布局也不留空隙。
        ⚠️ display:none 的 iframe 仍会加载并执行内部脚本（已端到端复验 cookie 照常写入）。 */
     [data-testid="stElementContainer"]:has(> iframe[title="st.iframe"]) {{ display: none !important; }}
+    /* 案例背景正文统一字号（v2.9.21）：比正文 18px 大一号 = 20px。
+       4 个答题页 + 错题本 TOP20 + 成绩报告/考试记录回顾共 11 处渲染点
+       统一挂 .sx-case-bg，字号只在这里定义一处，避免各处再散落写 px。 */
+    .sx-case-bg {{ font-size: 1.111rem !important; line-height: 1.8; }}
 </style>
 """, unsafe_allow_html=True)
 

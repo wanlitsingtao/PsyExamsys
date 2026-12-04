@@ -17,7 +17,7 @@ from utils.data_manager import (
     get_question_stats, get_top_wrong_by_history,
     sync_session_identity, refresh_stats_cache_after_submit,
 )
-from utils.answer_card import render_answer_card
+from utils.answer_card import render_answer_card, case_background_html
 
 
 def _get_cached_qstats(qid):
@@ -196,7 +196,7 @@ def _render_top20_item(item, rank, expanded=False):
         # 案例题：在题目上方显示案例背景
         case_bg = item.get("case_background", "")
         if case_bg:
-            st.markdown(f"**📋 案例背景：** {case_bg}")
+            st.markdown(case_background_html(case_bg), unsafe_allow_html=True)
 
         # 完整题目
         st.markdown(f"**📝 题目：** {item['question']}")
@@ -369,7 +369,7 @@ def _render_analysis_detail(item, idx, total):
     case_bg = item.get("case_background", "")
     if case_bg:
         with st.expander("📋 案例背景", expanded=True):
-            st.markdown(case_bg)
+            st.markdown(case_background_html(case_bg, label=False), unsafe_allow_html=True)
 
     # 题目
     st.markdown("---")
@@ -578,7 +578,7 @@ def _show_wrong_practice():
             case_bg = q.get("case_background", "")
             if case_bg:
                 with st.expander("📋 **案例背景**", expanded=True):
-                    st.markdown(case_bg)
+                    st.markdown(case_background_html(case_bg, label=False), unsafe_allow_html=True)
 
             st.markdown(f"**{q['question']}**")
 
@@ -693,7 +693,7 @@ def _show_wrong_practice():
             case_bg = q.get("case_background", "")
             if case_bg:
                 with st.expander("📋 **案例背景**", expanded=True):
-                    st.markdown(case_bg)
+                    st.markdown(case_background_html(case_bg, label=False), unsafe_allow_html=True)
             st.markdown(f"**{q['question']}**")
             # 正文区按钮字号与不确定开关一致（答题卡区有 10px 覆盖）
             st.markdown("""
@@ -844,7 +844,9 @@ def _show_wrong_practice():
                     # 案例背景
                     _wcase_bg = _wq.get("case_background", "")
                     if _wcase_bg:
-                        st.markdown(f"**📋 案例背景**：{_wcase_bg[:200]}{'...' if len(_wcase_bg) > 200 else ''}")
+                        st.markdown(case_background_html(
+                            _wcase_bg[:200] + ('...' if len(_wcase_bg) > 200 else '')),
+                            unsafe_allow_html=True)
                     
                     st.markdown(f"**题目**: {_wq['question']}")
                     

@@ -4,6 +4,7 @@
 """
 import streamlit as st
 import pandas as pd
+from utils.answer_card import case_background_html
 from utils.data_manager import (
     load_wrong_questions, get_wrong_stats,
     load_exam_records, load_mock_exam_records,
@@ -509,24 +510,18 @@ def _show_exam_stats(exam_records, mock_records):
             h4.markdown("**错题回顾**")
             for i, (sid, records) in enumerate(recent_sessions):
                 date = max(r.get("date", "") for r in records)
-                psy = next((r for r in records if r.get("subject") == "psychology"), None)
-                cou = next((r for r in records if r.get("subject") == "counseling"), None)
-
-                types = []
-                if psy:
-                    types.append("心理学综合")
-                if cou:
-                    types.append("咨询实务")
-                type_str = " + ".join(types) if types else "—"
-
-                total_score = (psy.get("score", 0) if psy else 0) + (cou.get("score", 0) if cou else 0)
-                total_max = (psy.get("max_score", 0) if psy else 0) + (cou.get("max_score", 0) if cou else 0)
+                # 🩸 用纯函数统一算，初级（junior_basic / junior_skill /
+                #    junior_psychology）才不会显示成「— / —」
+                type_str, total_score, total_max = _mock_session_label(records)
                 pct = total_score / total_max * 100 if total_max else 0
                 color = "#22c55e" if pct >= 60 else "#ef4444"
+                # 🩸 分数不能用 .0f：初级「漏选得 0.5 分」会产生 87.5 这样的成绩，
+                #    取整显示成 88 等于报错成绩。用 :g 让整数仍显示 100、小数保留 87.5。
+                _score_txt, _max_txt = f"{total_score:g}", f"{total_max:g}"
                 total_html = (
                     f'<div style="display:flex;align-items:center;gap:8px;">'
-                    f'<span style="font-weight:700;font-size:16px;min-width:42px;">{total_score:.0f}</span>'
-                    f'<span style="color:#999;">/ {total_max:.0f}</span>'
+                    f'<span style="font-weight:700;font-size:16px;min-width:42px;">{_score_txt}</span>'
+                    f'<span style="color:#999;">/ {_max_txt}</span>'
                     f'<div style="flex:1;background:#e5e7eb;border-radius:4px;height:8px;min-width:50px;">'
                     f'<div style="width:{pct:.0f}%;height:100%;background:{color};border-radius:4px;min-width:3px;"></div>'
                     f'</div>'
@@ -645,6 +640,39 @@ def _recent_mock_sessions(mock_records):
         key=lambda x: max(r.get("date", "") for r in x[1]),
         reverse=True,
     )[:5]
+
+
+def _mock_session_label(records):
+    """算一场模拟考在统计页显示的「类型」与「总分」。
+
+    🩸 不能只认 psychology / counseling 两种 subject（2026-12-03 用户报障：
+    初级记录的类型和总分全是「—」）。初级存的是 junior_basic / junior_skill
+    （旧单科是 junior_psychology），被旧逻辑全部跳过 → 类型和满分都算成空。
+
+    口径：
+      · 类型优先取记录里的 subject_name（提交时按真实试卷名写入），
+        老记录没有该字段时按 subject 映射兜底；
+      · 一场考试可能有多个科目记录（四级两科同场），全部累加；
+        初级两科独立开考时一场通常只有一科，累加结果就是该科成绩。
+    """
+    labels = {
+        "psychology": "心理学综合",
+        "counseling": "咨询实务",
+        "junior_basic": "基础知识",
+        "junior_skill": "操作技能",
+        "junior_psychology": "心理学综合",   # legacy 单科初级
+    }
+    types, total_score, total_max = [], 0.0, 0.0
+    for r in records:
+        label = (r.get("subject_name") or "").strip() or labels.get(r.get("subject", ""), "")
+        if label and label not in types:
+            types.append(label)
+        try:
+            total_score += float(r.get("score") or 0)
+            total_max += float(r.get("max_score") or 0)
+        except (TypeError, ValueError):
+            pass                      # 老记录里非数字的脏值不该让整页崩溃
+    return " + ".join(types) if types else "—", total_score, total_max
 
 
 def _open_review(section, session_id, date):
@@ -909,7 +937,7 @@ def _render_record_review(record, rows, questions, key_prefix="rv"):
         correct = _fmt_review_answer(tp, q.get("answer", ""))
         with st.expander(f"❌ 第{i}题 · {tp_name} · 你答「{yours}」，正确「{correct}」"):
             if q.get("case_background"):
-                st.markdown(f"**案例背景**：{q['case_background']}")
+                st.markdown(case_background_html(q['case_background']), unsafe_allow_html=True)
             st.markdown(q.get("question", ""))
             for opt_key in sorted((q.get("options") or {}).keys()):
                 st.markdown(f"- **{opt_key}**. {q['options'][opt_key]}")
