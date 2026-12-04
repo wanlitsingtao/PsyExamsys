@@ -150,8 +150,17 @@ def _show_mock_start_junior():
                 actual_q = cfg["single_count"] + cfg["multi_count"]
                 actual_score = cfg["single_count"] * cfg["single_score"] + cfg["multi_count"] * cfg["multi_score"]
                 st.info(f"📌 案例题尚未导入，本次实际 **{actual_q}** 题 / 满分 **{actual_score:.0f}** 分；导入后自动补齐。")
+
+    # 🩸 开始按钮必须放在独立的同一行 st.columns 里（v2.9.22）：
+    # 两科「知识模块」条数不同（基础 10 项 vs 技能 4 项），换行数不等；
+    # 若按钮跟着各列内容排，左列会被多出的行顶低约 19px，两按钮底端不齐。
+    # 抽出来统一渲染后，两个 st.button 落在同一 horizontal block，天然顶/底对齐。
+    _btn_cols = st.columns(2)
+    for col, key in zip(_btn_cols, ("junior_basic", "junior_skill")):
+        with col:
             st.markdown("---")
-            if st.button(f"开始{cfg['name']}", key=f"start_{key}", use_container_width=True, type="primary"):
+            _name = MOCK_EXAM_CONFIG[key]["name"]
+            if st.button(f"开始{_name}", key=f"start_{key}", use_container_width=True, type="primary"):
                 _start_subject(key)
 
     st.markdown("### 📋 考试规则")
