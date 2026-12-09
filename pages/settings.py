@@ -14,10 +14,51 @@ from utils.data_manager import (
     load_config, save_config, load_questions, import_questions, clear_questions,
     count_questions, get_question_count, backup_data,
     load_case_studies, save_case_studies, clear_exam_records, invalidate_rerun_cache,
+    get_available_exam_types,
     EXAM_TYPE_LABELS, DEFAULT_EXAM_TYPE, PUBLIC_OWNER,
 )
 from utils.account_manager import is_admin, list_users, ROLE_ADMIN
 from utils.parser import batch_parse
+
+NEW_EXAM_TYPE_LABEL = "➕ 新建题库类型（管理员）"
+
+
+def _import_exam_choices(available_types, is_admin_user, preferred_code=None):
+    """构造导入目标下拉项，返回 (显示标签列表, 标签→短码映射, 默认下标)。
+
+    题库清单必须来自数据库里实际存在的 exam_type：
+    EXAM_TYPE_LABELS 只是显示名映射，历史上只登记了四级，不能当题库清单用。
+    """
+    pairs = [(code, label or code) for code, label in available_types]
+    if not pairs:
+        # 空库兜底：保留系统默认题库，否则非管理员会面对一个没有选项的下拉框。
+        pairs = [(DEFAULT_EXAM_TYPE, EXAM_TYPE_LABELS.get(DEFAULT_EXAM_TYPE, DEFAULT_EXAM_TYPE))]
+
+    labels, codes = [], []
+    for code, label in pairs:
+        # 防御性去重：同名标签会让 st.selectbox 无法区分两个不同短码。
+        if label in labels:
+            label = f"{label}（{code}）"
+        labels.append(label)
+        codes.append(code)
+
+    if is_admin_user:
+        labels.append(NEW_EXAM_TYPE_LABEL)
+        codes.append(None)
+    label_to_code = dict(zip(labels, codes))
+
+    default_index = 0
+    for wanted in (preferred_code, DEFAULT_EXAM_TYPE):
+        if wanted is None:
+            continue
+        for i, code in enumerate(codes):
+            if code == wanted:
+                default_index = i
+                break
+        else:
+            continue
+        break
+    return labels, label_to_code, default_index
 
 
 def show_settings():
@@ -93,18 +134,33 @@ def _show_tab_questions(is_admin_user: bool):
     else:
         _public_ack = True
 
-    # 目标 exam_type
-    exam_options = list(EXAM_TYPE_LABELS.keys())
-    exam_labels_display = [EXAM_TYPE_LABELS[k] for k in exam_options]
-    default_idx = exam_options.index(DEFAULT_EXAM_TYPE) if DEFAULT_EXAM_TYPE in exam_options else 0
+    # 目标 exam_type：从数据库实际存在的题库动态生成，不再读写死的 EXAM_TYPE_LABELS
+    available_types = get_available_exam_types()
+    current_exam = st.session_state.get("exam_type", DEFAULT_EXAM_TYPE)
+    exam_labels_display, label_to_code, default_idx = _import_exam_choices(
+        available_types, is_admin_user, current_exam)
     selected_target = st.selectbox(
         "选择题目归属的题库类型",
         exam_labels_display,
         index=default_idx,
         key="import_exam_target",
-        help="新导入的题目将标记为此题库类型",
+        help="新导入的题目将标记为此题库类型；已有题库来自当前可见题库。",
     )
-    target_exam_type = exam_options[exam_labels_display.index(selected_target)]
+    if selected_target == NEW_EXAM_TYPE_LABEL:
+        st.caption("新题库类型只在首次导入题目后出现在侧边栏。")
+        new_exam_type = st.text_input(
+            "新题库类型名称",
+            key="import_new_exam_type",
+            placeholder="例如：心理学会咨询师二级",
+        )
+        target_exam_type = new_exam_type.strip()
+        if not target_exam_type:
+            st.info("请输入新题库类型名称后再导入。")
+        elif target_exam_type in {code for code, _ in available_types}:
+            st.error(f"题库类型「{target_exam_type}」已存在，请直接选择它。")
+            target_exam_type = ""
+    else:
+        target_exam_type = label_to_code.get(selected_target, DEFAULT_EXAM_TYPE)
 
     st.markdown("---")
 
@@ -125,7 +181,7 @@ def _show_tab_questions(is_admin_user: bool):
 
         col_i1, col_i2 = st.columns([1, 3])
         if col_i1.button("🚀 批量导入所有文件", use_container_width=True, type="primary",
-                         disabled=not _public_ack):
+                         disabled=(not _public_ack or not target_exam_type)):
             with st.spinner("正在解析题库文件..."):
                 progress_bar = st.progress(0, text="准备解析...")
                 log_area = st.empty()
@@ -163,7 +219,7 @@ def _show_tab_questions(is_admin_user: bool):
     )
 
     if uploaded:
-        if st.button("解析并导入上传的文件", use_container_width=True, disabled=not _public_ack):
+        if st.button("解析并导入上传的文件", use_container_width=True, disabled=(not _public_ack or not target_exam_type)):
             with st.spinner("正在解析上传的文件..."):
                 import tempfile
                 import os
