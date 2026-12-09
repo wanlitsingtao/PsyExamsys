@@ -15,12 +15,12 @@ from utils.data_manager import (
     count_questions, get_question_count, backup_data,
     load_case_studies, save_case_studies, clear_exam_records, invalidate_rerun_cache,
     get_available_exam_types,
-    EXAM_TYPE_LABELS, DEFAULT_EXAM_TYPE, PUBLIC_OWNER,
+    EXAM_TYPE_LABELS, DEFAULT_EXAM_TYPE,
 )
 from utils.account_manager import is_admin, list_users, ROLE_ADMIN
 from utils.parser import batch_parse
 
-NEW_EXAM_TYPE_LABEL = "➕ 新建题库类型（管理员）"
+NEW_EXAM_TYPE_LABEL = "➕ 新建题库类型"
 
 
 def _import_exam_choices(available_types, is_admin_user, preferred_code=None):
@@ -69,7 +69,7 @@ def show_settings():
     if _is_adm:
         tab1, tab2, tab3 = st.tabs(["📚 题库管理", "⚙️ 系统设置", "👥 用户管理"])
         with tab1:
-            _show_tab_questions(is_admin_user=True)
+            _show_tab_questions()
         with tab2:
             _show_tab_config()
         with tab3:
@@ -77,7 +77,7 @@ def show_settings():
     else:
         tab1, tab2 = st.tabs(["📚 题库管理", "⚙️ 系统设置"])
         with tab1:
-            _show_tab_questions(is_admin_user=False)
+            _show_tab_questions()
         with tab2:
             _show_tab_config()
 
@@ -86,65 +86,20 @@ def show_settings():
 # 题库管理
 # ============================
 
-def _show_tab_questions(is_admin_user: bool):
-    """题库管理标签页（按角色分区）"""
-    st.markdown("### 📚 题库管理")
-    st.markdown("")
+@st.fragment
+def _render_import_area(available_types, label_to_code, default_idx):
+    """导入区局部刷新：切换归属题库只重跑本片段，不重建整页。
 
-    visible = len(load_questions())
-    public_n = count_questions(owner_id=PUBLIC_OWNER)
-    mine_n = count_questions()
-    stats = get_question_count()
-
-    if is_admin_user:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("可见题库", f"{visible} 题")
-        c2.metric("公共题库", f"{public_n} 题", help="对所有用户可见，只有管理员能改")
-        c3.metric("我的题库", f"{mine_n} 题", help="只有你自己可见")
-    else:
-        st.markdown(f"**可见题库**: 共 {visible} 题（公共 {public_n} 题 + 我的 {mine_n} 题）")
-
-    if stats["total"] > 0:
-        col1, col2, col3 = st.columns(3)
-        col1.metric("单选题", stats["single"])
-        col2.metric("多选题", stats["multi"])
-        col3.metric("判断题", stats["judge"])
-
-    st.markdown("---")
-
-    # ---- 导入目标 ----
-    st.markdown("#### 📂 导入目标")
-    if is_admin_user:
-        _target = st.radio(
-            "题目导入到哪个范围",
-            ["我的题库（只有自己可见）", "公共题库（所有用户都会看到）"],
-            horizontal=True,
-            key="import_owner_choice",
-            help="公共题库只有管理员能改，改动立即对所有用户生效。",
-        )
-        import_to_public = _target.startswith("公共")
-    else:
-        st.caption("导入的题目只会进入 **我的题库**，不影响其他用户。")
-        import_to_public = False
-    import_owner_id = PUBLIC_OWNER if import_to_public else None
-
-    if import_to_public:
-        st.warning("⚠️ 你正在向 **公共题库** 导入，所有用户都会看到这些题目。")
-        _public_ack = st.checkbox("我确认导入公共题库", key="ack_public_import")
-    else:
-        _public_ack = True
-
-    # 目标 exam_type：从数据库实际存在的题库动态生成，不再读写死的 EXAM_TYPE_LABELS
-    available_types = get_available_exam_types()
-    current_exam = st.session_state.get("exam_type", DEFAULT_EXAM_TYPE)
-    exam_labels_display, label_to_code, default_idx = _import_exam_choices(
-        available_types, is_admin_user, current_exam)
+    为什么用 fragment 而不是 form：
+      选择「新建题库类型」后仍需立即出现名称输入框/重名报错，form 要等提交才生效；
+      fragment 保留即时反馈，同时把重跑范围从整页缩到这一块。
+    """
     selected_target = st.selectbox(
         "选择题目归属的题库类型",
-        exam_labels_display,
+        list(label_to_code.keys()),
         index=default_idx,
         key="import_exam_target",
-        help="新导入的题目将标记为此题库类型；已有题库来自当前可见题库。",
+        help="导入只进入你自己的题库；已有题库来自当前可见题库。",
     )
     if selected_target == NEW_EXAM_TYPE_LABEL:
         st.caption("新题库类型只在首次导入题目后出现在侧边栏。")
@@ -181,7 +136,7 @@ def _show_tab_questions(is_admin_user: bool):
 
         col_i1, col_i2 = st.columns([1, 3])
         if col_i1.button("🚀 批量导入所有文件", use_container_width=True, type="primary",
-                         disabled=(not _public_ack or not target_exam_type)):
+                         disabled=not target_exam_type):
             with st.spinner("正在解析题库文件..."):
                 progress_bar = st.progress(0, text="准备解析...")
                 log_area = st.empty()
@@ -202,13 +157,13 @@ def _show_tab_questions(is_admin_user: bool):
 
                 case_studies_to_save = _build_case_studies(new_questions, case_backgrounds, target_exam_type)
                 report = _import_and_report(new_questions, case_studies_to_save,
-                                            import_owner_id, target_exam_type)
+                                            None, target_exam_type)
 
                 progress_bar.empty()
                 log_area.empty()
-                _render_report(report, target_exam_type, import_to_public)
+                _render_report(report, target_exam_type)
                 backup_data()
-                st.rerun()
+                st.rerun()  # 导入后整页重跑，刷新计数与新题库选项
 
     st.markdown("---")
 
@@ -219,7 +174,8 @@ def _show_tab_questions(is_admin_user: bool):
     )
 
     if uploaded:
-        if st.button("解析并导入上传的文件", use_container_width=True, disabled=(not _public_ack or not target_exam_type)):
+        if st.button("解析并导入上传的文件", use_container_width=True,
+                     disabled=not target_exam_type):
             with st.spinner("正在解析上传的文件..."):
                 import tempfile
                 import os
@@ -244,12 +200,47 @@ def _show_tab_questions(is_admin_user: bool):
                 if all_new:
                     for q in all_new:
                         q["exam_type"] = target_exam_type
-                    report = _import_and_report(all_new, [], import_owner_id, target_exam_type)
-                    _render_report(report, target_exam_type, import_to_public)
+                    report = _import_and_report(all_new, [], None, target_exam_type)
+                    _render_report(report, target_exam_type)
                     backup_data()
                     st.rerun()
 
+
+def _show_tab_questions(is_admin_user: bool = True):
+    """题库管理标签页。
+
+    参数保留只为兼容旧调用：配置页现已只面向当前用户自己的题库，
+    公共题库导入/清空移到后续独立管理员页，所有导入 owner 恒为 None。
+    """
+    st.markdown("### 📚 题库管理")
+    st.markdown("")
+
+    visible = len(load_questions())
+    mine_n = count_questions()
+    stats = get_question_count()
+
+    c1, c2 = st.columns(2)
+    c1.metric("可见题库", f"{visible} 题")
+    c2.metric("我的题库", f"{mine_n} 题", help="导入/清空只作用于这里，不影响其他用户")
+
+    if stats["total"] > 0:
+        col1, col2, col3 = st.columns(3)
+        col1.metric("单选题", stats["single"])
+        col2.metric("多选题", stats["multi"])
+        col3.metric("判断题", stats["judge"])
+
     st.markdown("---")
+
+    # ---- 导入目标 ----
+    st.markdown("#### 📂 导入目标")
+    st.caption("导入的题目只会进入 **我的题库**，不影响其他用户。")
+    available_types = get_available_exam_types()
+    current_exam = st.session_state.get("exam_type", DEFAULT_EXAM_TYPE)
+    exam_labels_display, label_to_code, default_idx = _import_exam_choices(
+        available_types, True, current_exam)
+    _render_import_area(available_types, label_to_code, default_idx)
+
+    # 导入区已移入 _render_import_area（st.fragment 局部刷新），此处只放题库管理操作。
 
     # ---- 题库管理操作 ----
     st.markdown("#### 🗑️ 题库管理操作")
@@ -268,7 +259,7 @@ def _show_tab_questions(is_admin_user: bool):
         st.session_state.confirm_clear_records = current_exam
 
     st.markdown("")
-    _show_clear_questions_block(is_admin_user, mine_n, public_n)
+    _show_clear_questions_block(mine_n)
 
     # 清空答题记录确认
     if st.session_state.get("confirm_clear_records"):
@@ -330,10 +321,9 @@ def _import_and_report(questions, case_studies_to_save, owner_id, target_exam_ty
     return import_questions(questions, owner_id=owner_id, mode="append", exam_type=target_exam_type)
 
 
-def _render_report(report, target_exam_type, import_to_public):
-    scope = "公共题库" if import_to_public else "我的题库"
+def _render_report(report, target_exam_type):
     st.success(
-        f"✅ 导入完成（{scope}）：新增 **{report['added']}** 题，"
+        f"✅ 导入完成（我的题库）：新增 **{report['added']}** 题，"
         f"更新 **{report['updated']}** 题，未变 {report['unchanged']} 题，"
         f"跳过重复 {report['skipped']} 题"
     )
@@ -346,41 +336,22 @@ def _render_report(report, target_exam_type, import_to_public):
                 st.markdown(f"... 还有 {len(logs) - 50} 条")
 
 
-def _show_clear_questions_block(is_admin_user: bool, mine_n: int, public_n: int):
-    """清空题库操作：普通用户只清自己的；管理员可选清公共题库"""
-    if not is_admin_user:
-        st.caption(f"清空只作用于 **我的题库**（当前 {mine_n} 题），公共题库不受影响。")
-        if st.button("🗑️ 清空我的题库", use_container_width=True, disabled=(mine_n == 0)):
-            st.session_state.confirm_clear_questions = "mine"
-        target_label = "我的题库"
-        owner_id = None
-    else:
-        st.caption(f"公共题库当前 {public_n} 题；我的题库当前 {mine_n} 题。")
-        cc0, cc1 = st.columns(2)
-        if cc0.button("🗑️ 清空我的题库", use_container_width=True, disabled=(mine_n == 0)):
-            st.session_state.confirm_clear_questions = "mine"
-        if cc1.button("⚠️ 清空公共题库", use_container_width=True,
-                      disabled=(public_n == 0),
-                      help="会影响所有用户，请谨慎操作。"):
-            st.session_state.confirm_clear_questions = "public"
-        target_label = "公共题库" if st.session_state.get("confirm_clear_questions") == "public" else "我的题库"
-        owner_id = PUBLIC_OWNER if st.session_state.get("confirm_clear_questions") == "public" else None
+def _show_clear_questions_block(mine_n: int):
+    """清空题库操作：配置页只清自己的题库，公共题库留待独立管理员页。"""
+    st.caption(f"清空只作用于 **我的题库**（当前 {mine_n} 题），公共题库与其他用户不受影响。")
+    if st.button("🗑️ 清空我的题库", use_container_width=True, disabled=(mine_n == 0)):
+        st.session_state.confirm_clear_questions = "mine"
 
     if st.session_state.get("confirm_clear_questions"):
-        is_public = st.session_state.get("confirm_clear_questions") == "public"
-        if is_public:
-            st.error("⚠️⚠️ 确认清空 **公共题库** 吗？所有用户都会立刻看不到这些题目，"
-                     "且此操作不可恢复！（用户的答题统计与错题记录会保留，不会丢失）")
-        else:
-            st.error("⚠️ 确认清空 **我的题库** 吗？此操作不可恢复！"
-                     "（公共题库与你的答题记录都会保留）")
+        st.error("⚠️ 确认清空 **我的题库** 吗？此操作不可恢复！"
+                 "（公共题库与你的答题记录都会保留）")
         cc1, cc2 = st.columns(2)
         if cc1.button("✅ 确认清空", type="primary", use_container_width=True):
-            n = clear_questions(owner_id=owner_id)
+            n = clear_questions(owner_id=None)
             st.session_state.questions = load_questions()
             st.session_state._data_version = st.session_state.get("_data_version", 0) + 1
             st.session_state.confirm_clear_questions = False
-            st.success(f"✅ 已清空{target_label}的 {n} 道题")
+            st.success(f"✅ 已清空我的题库中的 {n} 道题")
             st.rerun()
         if cc2.button("❌ 取消", use_container_width=True):
             st.session_state.confirm_clear_questions = False

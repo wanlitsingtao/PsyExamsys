@@ -665,10 +665,10 @@ if "_cloud_chrome_hidden" not in st.session_state:
     st.session_state._cloud_chrome_hidden = True
 
 # 初始化 session_state
-from utils.data_manager import load_config, save_config, load_questions, get_available_exam_types, DEFAULT_EXAM_TYPE, invalidate_rerun_cache, get_questions_version, set_current_user
+from utils.data_manager import load_config, save_config, load_questions, get_available_exam_types, DEFAULT_EXAM_TYPE, invalidate_rerun_cache, get_questions_version, set_current_user, set_public_only
 from utils.account_manager import (
     generate_device_fingerprint, get_or_create_user, ensure_admin, is_admin,
-    is_admin_password_default, ROLE_ADMIN,
+    is_admin_password_default, ROLE_ADMIN, AccountManager,
     # 身份持久化令牌（Cookie 承载）：修复指纹漂移 / 会话回收导致的身份丢失
     sign_user_id, verify_user_token, device_bound_user_id, bind_device_if_absent,
     IDENTITY_COOKIE_NAME, IDENTITY_TOKEN_PARAM,
@@ -911,6 +911,26 @@ if _cur_role is None:
     _cur_role = ROLE_ADMIN if is_admin(st.session_state._user_id) else "user"
     st.session_state._role = _cur_role
 IS_ADMIN = (_cur_role == ROLE_ADMIN)
+
+# ---- 账号绑定状态：游客（未绑定账号）只读公共题库 ----
+# 判定口径：当前设备指纹能反查到一个**有用户名**的账号 = 已绑定用户。
+# 只按 user_id 存在与否不够——每个游客首次访问都会自动建一条无 username 的 user 记录。
+_acct_mgr = AccountManager()
+# 优先按「当前 user_id 是否对应账号」判定——测试/令牌恢复时可能还没写 _device_fp；
+# 只有当前身份是游客时，才按设备指纹兜底查一次（防止用户切走后设备仍留旧绑定）。
+_bound_acct_early = _acct_mgr.get_account_for_user_id(
+    st.session_state.get("_user_id", "") or "")
+if not (_bound_acct_early and _bound_acct_early.get("username")):
+    _bound_uid_early = device_bound_user_id(st.session_state.get("_device_fp", ""))
+    _bound_acct_early = (_acct_mgr.get_account_for_user_id(_bound_uid_early)
+                         if _bound_uid_early else None)
+IS_BOUND_USER = bool(_bound_acct_early and _bound_acct_early.get("username"))
+if IS_BOUND_USER and not st.session_state.get("_current_username"):
+    # 令牌登录的新设备：_resolve_current_user 已把设备登记到该账号，这里回填显示名
+    st.session_state._current_username = _bound_acct_early["username"]
+    st.session_state._current_user_bound_fp = st.session_state.get("_device_fp", "")
+# 游客题目可见性收窄到公共题库；答题记录仍按真实 user_id 隔离，不受影响。
+set_public_only(not IS_BOUND_USER)
 
 # 检测题库数据版本号是否变更（仅在 save_questions 导入/替换题库时递增），
 # 答题过程中的自动保存、统计更新等不会触发，避免页面答题中途被刷出
@@ -1225,7 +1245,7 @@ if "nav" in st.session_state and st.session_state.nav not in nav_keys:
         # 旧值无法识别，fallback 到首页（与首次访问默认一致）
         st.session_state.nav = nav_keys[0]
 
-# 用模块 key 作为导航 radio 的值，format_func 负责显示带角标的标签。
+# 用模块 key 作为导航值，_nav_label 负责显示带角标的标签。
 # 这样当切换题库保留当前模块时，即使"错题本"角标数量变化，导航值(模块 key)也不会失效。
 def _nav_label(key: str) -> str:
     icon = menu_items[key]
@@ -1233,19 +1253,32 @@ def _nav_label(key: str) -> str:
         return f"{icon} {key}{wrong_badge}"
     return f"{icon} {key}"
 
-# 支持从按钮跳转（快速入口）
-nav_key_from_button = st.session_state.pop("nav_to", None)
-nav_default_index = 0
-if nav_key_from_button:
-    for i, k in enumerate(nav_keys):
-        if k == nav_key_from_button:
-            nav_default_index = i
-            break
+# 游客：巩固练习/错题本/助记助学/配置管理置灰不可点；
+# 首页、专项训练、模拟考试仍可用，且题目可见性已由 set_public_only 收窄为公共题库。
+GUEST_DISABLED_NAV = {"巩固练习", "错题本", "助记助学", "配置管理"}
 
-selected_key = st.sidebar.radio(
-    "导航", nav_keys, key="nav", index=nav_default_index,
-    format_func=_nav_label,
-)
+nav_key_from_button = st.session_state.pop("nav_to", None)
+if nav_key_from_button:
+    st.session_state.nav = nav_key_from_button
+selected_key = st.session_state.get("nav", "首页")
+if selected_key not in nav_keys:
+    selected_key = "首页"
+if not IS_BOUND_USER and selected_key in GUEST_DISABLED_NAV:
+    selected_key = "专项训练"
+st.session_state.nav = selected_key
+
+for _k in nav_keys:
+    _disabled = (not IS_BOUND_USER and _k in GUEST_DISABLED_NAV)
+    if st.sidebar.button(
+        _nav_label(_k), key=f"nav_btn_{_k}", use_container_width=True,
+        disabled=_disabled,
+        type="primary" if (not _disabled and _k == selected_key) else "secondary",
+    ):
+        st.session_state.nav = _k
+        st.rerun()
+
+if not IS_BOUND_USER:
+    st.sidebar.caption("🔒 绑定账号后可解锁巩固练习、错题本、助记助学与配置管理。")
 
 st.sidebar.markdown("---")
 
@@ -1259,8 +1292,7 @@ st.sidebar.markdown("---")
 #   显示策略：已登录 → "用户 wanli" + 绑定的原始指纹 + "可跨设备同步"；
 #           未登录 → "访客 xxx"。
 with st.sidebar.container():
-    from utils.account_manager import AccountManager
-    _acct_mgr = AccountManager()
+    # _acct_mgr / _bound_acct 已在导航前算好，账号面板直接复用
     _bound_acct = _acct_mgr.get_bound_account(st.session_state._device_fp)
 
     # 当前用户身份（优先用 session_state 缓存，未登录时按 user_id 反查）

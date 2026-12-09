@@ -131,6 +131,29 @@ _rerun_cache_stats = {}  # 按 exam_type 分别缓存
 _rerun_cache_stats_user = None
 _rerun_cache_version = 0
 
+# 游客（未绑定账号）只读公共题库：用一个不存在的 owner 短码传给 DAO，
+# 于是 SQL 的 (owner_id = '__public__' OR owner_id = ?) 只命中公共题。
+# 不能改 user_id 本身——答题记录/统计/错题仍要按游客真实 user_id 隔离。
+PUBLIC_ONLY_OWNER = "__public_only_guest__"
+_public_only = False
+
+
+def set_public_only(enabled: bool):
+    """切换「游客只读公共题库」模式（每帧由 app.py 按账号绑定状态调用）。"""
+    global _public_only
+    if _public_only != bool(enabled):
+        _public_only = bool(enabled)
+        invalidate_rerun_cache()  # 模式切换后旧缓存里可能混着私人题，必须重读
+
+
+def is_public_only() -> bool:
+    return _public_only
+
+
+def _visible_user_id():
+    """给 DAO 的题目可见性参数：游客模式传哨兵，正常模式传 None（用当前用户）。"""
+    return PUBLIC_ONLY_OWNER if _public_only else None
+
 
 def invalidate_rerun_cache():
     """每次 Streamlit rerun 开始时调用，清除数据缓存"""
@@ -323,7 +346,7 @@ def load_questions():
     global _rerun_cache_questions, _rerun_cache_questions_user
     if _rerun_cache_questions is not None and _rerun_cache_questions_user == _current_user_id:
         return _rerun_cache_questions
-    _rerun_cache_questions = _get_dao().load_questions()
+    _rerun_cache_questions = _get_dao().load_questions(user_id=_visible_user_id())
     _rerun_cache_questions_user = _current_user_id
     return _rerun_cache_questions
 
@@ -408,8 +431,9 @@ def get_questions_by_exam_type(exam_type):
 # ============================
 
 def load_case_studies(exam_type=None, subject_key=None):
-    """加载案例（可按 exam_type / 科目 subject_key 过滤）"""
-    return _get_dao().load_case_studies(exam_type=exam_type, subject_key=subject_key)
+    """加载案例（可按 exam_type / 科目 subject_key 过滤）；游客只读公共案例。"""
+    return _get_dao().load_case_studies(
+        exam_type=exam_type, subject_key=subject_key, user_id=_visible_user_id())
 
 
 def save_case_studies(case_studies, owner_id=None):
