@@ -136,6 +136,8 @@ _CONFLICT_TARGETS = {
     "app_config":         ["key"],
     "case_studies":       ["id"],
     "drafts":             ["id"],
+    "exam_banks":         ["id"],
+    "exam_categories":    ["id"],
     "question_stats":     ["question_id", "user_id"],
     "questions":          ["id"],
     "study_records":      ["session_id"],
@@ -777,7 +779,8 @@ class PgConnection:
 # 结构自检用：必须存在的表
 REQUIRED_TABLES = [
     "users", "user_devices", "app_config", "user_config",
-    "questions", "case_studies", "question_stats", "wrong_questions",
+    "questions", "case_studies", "exam_banks", "exam_categories",
+    "question_stats", "wrong_questions",
     "answer_records", "exam_records", "mock_exam_records",
     "study_records", "drafts",
 ]

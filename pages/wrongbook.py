@@ -12,7 +12,7 @@ from utils.data_manager import (
     get_top_wrong_questions, check_answer, get_answer_display,
     batch_update_wrong_and_stats,
     remove_wrong_question, clear_all_wrong, get_wrong_stats,
-    load_questions, load_question_stats, infer_category,
+    load_questions, load_question_stats, load_wrong_questions, infer_category,
     get_all_wrong_with_stats,
     get_question_stats, get_top_wrong_by_history,
     sync_session_identity, refresh_stats_cache_after_submit,
@@ -26,6 +26,24 @@ def _get_cached_qstats(qid):
     if qid in cache:
         return cache[qid]
     return get_question_stats(qid)
+
+
+def _orphan_notice(exam_type=None):
+    """基础题库被管理员删除后，用户错题记录仍指向那些题 ID。
+
+    用户口径（2026-12-10）：删基础库只删公共侧，用户数据一行不动。这些记录不能
+    静默消失——这里给明确提示；列表本身仍只展示还能取到题干的题（删掉的题没法作答）。
+    """
+    try:
+        wrong_ids = set(load_wrong_questions(exam_type))
+        avail_ids = {q.get("id") for q in load_questions(exam_type)}
+    except Exception:
+        return
+    orphans = wrong_ids - avail_ids
+    if orphans:
+        st.warning(f"⚠️ 有 **{len(orphans)}** 道历史错题的所属题目已下架"
+                   "（公共基础题库调整）。你的错题记录、统计与考试记录都还在，"
+                   "这些题目暂不参与练习和解析。")
 
 
 def show_wrongbook():
@@ -148,6 +166,7 @@ def _show_top20_wrong():
     st.markdown("# 🔥 高频错题 TOP 20")
 
     items = _load_top20_cached()
+    _orphan_notice(st.session_state.get("exam_type"))
 
     if not items:
         st.info("暂无历史错题数据，答题后这里将展示高频错题。")
@@ -252,6 +271,7 @@ def _show_wrong_analysis():
         st.session_state[_wa_all_vkey] = _cur
         st.session_state[_wa_all_ekey] = _exam
     all_wrong = st.session_state.wa_all_wrong
+    _orphan_notice(_exam)
 
     # 2. 从 wa_all_wrong 构建 stats 缓存（避免全表加载）
     _wa_stats_vkey = "wa_stats_cache_v"

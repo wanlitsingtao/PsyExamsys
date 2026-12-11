@@ -118,7 +118,7 @@ def _show_wrong_stats(questions, wrong_list, wrong_stats, question_stats):
         if q:
             cat = q.get("category", "未知")
         else:
-            cat = "未知（题目已删除）"
+            cat = "未知（题目已下架）"
         if cat not in cat_wrong:
             cat_wrong[cat] = {"count": 0, "total_wrong": 0}
         cat_wrong[cat]["count"] += 1
@@ -164,7 +164,7 @@ def _show_wrong_stats(questions, wrong_list, wrong_stats, question_stats):
             question_text = q.get("question", "")[:50] + "..."
             cat = q.get("category", "未知")
         else:
-            question_text = "（题目已删除）"
+            question_text = "（题目已下架）"
             cat = "未知"
         top_data.append({
             "排名": i + 1,
@@ -927,7 +927,7 @@ def _render_record_review(record, rows, questions, key_prefix="rv"):
     for i, r in enumerate(wrong_rows, 1):
         q = q_map.get(r.get("question_id"))
         if q is None:
-            with st.expander(f"❌ 第{i}题 · 题目已不在当前题库"):
+            with st.expander(f"❌ 第{i}题 · 题目已下架（基础题库调整）"):
                 st.markdown(f"你的答案：{_fmt_review_answer('', r.get('user_answer'))}（题目已被删除，无从比对）")
             continue
         tp = q.get("type", "")

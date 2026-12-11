@@ -20,7 +20,19 @@ from utils.data_manager import (
     save_draft, load_drafts, delete_draft,
     load_case_studies, get_case_sub_questions, get_question_stats,
     sync_session_identity, refresh_stats_cache_after_submit,
+    get_mock_exam_config, get_exam_subjects, resolve_mock_rule,
 )
+
+
+def _exam_cfg(subject_key, exam_type=None):
+    """统一配置解析：系统默认（内置真实试卷 / 题库注册）+ 用户个人覆盖。
+
+    v2.9.26：模拟考试规则开放到用户「配置管理」，开始页/答题页/计分页
+    都走这里取同一份，避免各页读不同来源导致卷面与计分不一致。
+    """
+    et = exam_type or st.session_state.get("exam_type")
+    return resolve_mock_rule(subject_key, et, st.session_state.get("config") or {})
+
 from utils.answer_card import render_answer_card, case_background_html
 
 _logger = logging.getLogger(__name__)
@@ -67,6 +79,10 @@ def show_mock_exam():
         _show_exam_subject("junior_skill")
     elif st.session_state.mock_state == "junior_skill_finished":
         _show_subject_result("junior_skill")
+    elif st.session_state.mock_state == "__custom__":
+        _show_exam_subject("__custom__")
+    elif st.session_state.mock_state == "__custom__finished":
+        _show_subject_result("__custom__")
     elif st.session_state.mock_state == "all_finished":
         _show_final_result()
 
@@ -74,9 +90,11 @@ def show_mock_exam():
 def _show_mock_start():
     """显示模拟考试开始界面"""
     _exam_type = st.session_state.get("exam_type", "心理学会咨询师四级")
-    is_junior = (_exam_type == "心理协会咨询师初级")
+    _subjects = get_exam_subjects(_exam_type)
 
-    if is_junior:
+    if "__custom__" in _subjects:
+        _show_mock_start_custom()
+    elif "junior_basic" in _subjects:
         _show_mock_start_junior()
     else:
         _show_mock_start_four()
@@ -93,6 +111,7 @@ def _show_mock_start():
             "junior_psychology": "心理学综合",
             "junior_basic": "基础知识",
             "junior_skill": "操作技能",
+            "__custom__": "自定义题库",
         }
         for draft in mock_drafts:
             d_id = draft.get("draft_id", "")
@@ -115,6 +134,36 @@ def _show_mock_start():
         st.markdown("---")
 
 
+def _show_mock_start_custom():
+    """管理员新建题库 — 单科制开始界面（规则来自 exam_banks.exam_config）"""
+    _et = st.session_state.get("exam_type", "")
+    cfg = _exam_cfg("__custom__", _et)
+    st.markdown(f"### 🚀 {cfg.get('name', _et)} — 模拟考试")
+    st.markdown(f"本题库的考试规则由管理员在「管理员 → 题库管理」中维护。")
+    total_q = (cfg.get("single_count", 0) + cfg.get("multi_count", 0)
+               + cfg.get("judge_count", 0) + cfg.get("indefinite_count", 0))
+    full_score = (cfg.get("single_count", 0) * cfg.get("single_score", 0)
+                  + cfg.get("multi_count", 0) * cfg.get("multi_score", 0)
+                  + cfg.get("judge_count", 0) * cfg.get("judge_score", 0)
+                  + cfg.get("indefinite_count", 0) * cfg.get("indefinite_score", 0))
+    st.markdown(f"- 计划题数 **{total_q}** 道 | 计划满分 **{full_score:g}** 分 "
+                f"| **{cfg.get('time_minutes', 120)}** 分钟")
+    st.markdown(f"- 单选 {cfg.get('single_count', 0)} 题（每题 {cfg.get('single_score', 0)} 分）"
+                f" | 多选 {cfg.get('multi_count', 0)} 题（每题 {cfg.get('multi_score', 0)} 分）")
+    if cfg.get("judge_count", 0):
+        st.markdown(f"- 判断 {cfg['judge_count']} 题（每题 {cfg.get('judge_score', 0)} 分）")
+    if cfg.get("indefinite_count", 0):
+        st.markdown(f"- 案例题 {cfg['indefinite_count']} 小问"
+                    f"（每问 {cfg.get('indefinite_score', 0)} 分）")
+    cats = cfg.get("categories") or []
+    if cats:
+        st.markdown(f"- 抽题板块：{'、'.join(cats)}")
+    st.caption("题量不足时按题库实际情况抽取，满分按实际卷面计算。")
+    st.markdown("---")
+    if st.button("开始模拟考试", key="start_custom", use_container_width=True, type="primary"):
+        _start_subject("__custom__")
+
+
 def _show_mock_start_junior():
     """心理协会咨询师初级 — 双科制开始界面（两科独立、任选一科）"""
     _et = st.session_state.get("exam_type", "心理协会咨询师初级")
@@ -131,7 +180,7 @@ def _show_mock_start_junior():
 
     cols = st.columns(2)
     for col, key in zip(cols, ("junior_basic", "junior_skill")):
-        cfg = MOCK_EXAM_CONFIG[key]
+        cfg = _exam_cfg(key)
         with col:
             icon = "📘" if key == "junior_basic" else "📗"
             st.markdown(f"#### {icon} 初级 - {cfg['name']}")
@@ -159,7 +208,7 @@ def _show_mock_start_junior():
     for col, key in zip(_btn_cols, ("junior_basic", "junior_skill")):
         with col:
             st.markdown("---")
-            _name = MOCK_EXAM_CONFIG[key]["name"]
+            _name = _exam_cfg(key)["name"]
             if st.button(f"开始{_name}", key=f"start_{key}", use_container_width=True, type="primary"):
                 _start_subject(key)
 
@@ -175,8 +224,8 @@ def _show_mock_start_junior():
 
 def _show_mock_start_four():
     """心理学会咨询师四级 — 两科制模拟考试开始界面"""
-    psy = MOCK_EXAM_CONFIG["psychology"]
-    cou = MOCK_EXAM_CONFIG["counseling"]
+    psy = _exam_cfg("psychology")
+    cou = _exam_cfg("counseling")
 
     st.markdown("### 🚀 选择考试科目")
     st.markdown("请选择先考的科目（两科独立计时、独立提交）：")
@@ -246,18 +295,23 @@ def _start_subject(subject_key):
         if current_result is not None:
             st.session_state.mock_prev_result = current_result
 
-    cfg = MOCK_EXAM_CONFIG[subject_key]
+    cfg = _exam_cfg(subject_key)
     session_id = str(uuid.uuid4())[:8]
 
     # 根据科目映射到题源，再按优先级抽取（与专项训练完全一致）
     if subject_key in ("junior_basic", "junior_skill"):
         # 初级双科：按各自知识模块过滤，避免两科互相串题
-        allowed = set(MOCK_EXAM_CONFIG[subject_key].get("categories", []))
+        allowed = set(_exam_cfg(subject_key).get("categories", []))
         filtered = [q for q in st.session_state.questions
                     if q.get("category", "") in allowed]
     elif subject_key == "junior_psychology":
         # legacy 单科：不按超类过滤，使用当前题库全部题目
         filtered = list(st.session_state.questions)
+    elif subject_key == "__custom__":
+        # 管理员新建题库：按注册表中的板块白名单抽题；白名单为空=题库全部题目
+        _cats = set(cfg.get("categories") or [])
+        filtered = [q for q in st.session_state.questions
+                    if not _cats or q.get("category", "") in _cats]
     else:
         super_category_map = {"psychology": "心理学综合", "counseling": "咨询实务"}
         super_cat = super_category_map.get(subject_key, "")
@@ -436,7 +490,7 @@ def _show_exam_subject(subject_key):
             )
         st.session_state.mock_last_auto_save = _now
 
-    cfg = MOCK_EXAM_CONFIG[subject_key]
+    cfg = _exam_cfg(subject_key)
     eq = st.session_state.mock_questions
     total_q = len(eq)
     idx = st.session_state.mock_current
@@ -829,7 +883,7 @@ def _question_full_score(q, cfg):
 
 def _finish_subject(subject_key):
     """结束某一科考试，计算成绩"""
-    cfg = MOCK_EXAM_CONFIG[subject_key]
+    cfg = _exam_cfg(subject_key)
     eq = st.session_state.mock_questions
     total_q = len(eq)
     answers = st.session_state.mock_answers
@@ -1022,7 +1076,7 @@ def _show_subject_result(subject_key):
             exam_type=_exam_type, user_id=st.session_state.get("_user_id"))
         st.session_state.mock_stats_cache_exam_type = _exam_type
 
-    cfg = MOCK_EXAM_CONFIG[subject_key]
+    cfg = _exam_cfg(subject_key)
     result = st.session_state.mock_result
     total = result["total"]
     correct = result["correct"]
@@ -1176,6 +1230,11 @@ def _aggregate_final_result():
         st.session_state.mock_final_results = {
             "junior_psychology": current_result,
         }
+    elif subject_key == "__custom__":
+        # 管理员新建题库：单科制
+        st.session_state.mock_final_results = {
+            "__custom__": current_result,
+        }
     else:
         # 四级两科制：当前科为咨询实务，前一科为心理学综合
         prev_result = st.session_state.get("mock_prev_result")
@@ -1202,7 +1261,7 @@ def _show_final_result():
     num_subjects = len(results)
     cols = st.columns(num_subjects) if num_subjects > 0 else st.columns(1)
     for i, (key, res) in enumerate(results.items()):
-        cfg = MOCK_EXAM_CONFIG.get(key, {})
+        cfg = _exam_cfg(key)
         if res:
             total_score += res.get("score", 0)
             total_max += res.get("max_score", 0)

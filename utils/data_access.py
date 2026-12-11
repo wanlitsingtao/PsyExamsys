@@ -25,7 +25,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # 常量（本地定义，避免循环导入）
 # 数据目录可用环境变量 EXMSYS_DATA_DIR 覆盖 —— 两个用途：
@@ -315,6 +315,36 @@ DEFAULT_EXAM_TYPE = "心理学会咨询师四级"
 # 题库数据版本号的 config 键名（存 app_config，全局共享）
 QUESTIONS_VERSION_KEY = "_questions_data_version"
 
+# ---- 题库注册表（管理员界面）----
+# 注册表 ID 用确定性哈希：重复回填/覆盖时不会生成重复行，也不会撞到题目的 12 位 ID
+# （题目 ID 没有前缀，注册表统一加 bk_ / ct_ 前缀）。
+def bank_registry_id(owner_id: str, exam_type: str) -> str:
+    raw = f"{owner_id or PUBLIC_OWNER}|{exam_type or ''}"
+    return "bk_" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def category_registry_id(owner_id: str, exam_type: str, category: str) -> str:
+    raw = f"{owner_id or PUBLIC_OWNER}|{exam_type or ''}|{category or ''}"
+    return "ct_" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:12]
+
+
+# 新建题库的默认考试规则：60 单选 + 40 多选 = 100 分 / 120 分钟。
+# 管理员可在界面里改；只有注册表中 exam_config 非空且 exam_type 不在
+# MOCK_EXAM_CONFIG 里的题库才会走这套动态配置。
+DEFAULT_BANK_EXAM_CONFIG = {
+    "time_minutes": 120,
+    "single_count": 60,
+    "single_score": 1,
+    "multi_count": 40,
+    "multi_score": 1,
+    "judge_count": 0,
+    "judge_score": 0,
+    "indefinite_count": 0,
+    "indefinite_score": 0,
+    "dynamic_max_score": True,
+    "categories": [],
+}
+
 # 遗忘预警阈值缓存（按 (库路径, 用户) 隔离）
 _retention_threshold_cache: dict = {}
 
@@ -445,6 +475,41 @@ class DataAccess:
         raise NotImplementedError
 
     def get_questions_by_exam_type(self, exam_type, user_id=None) -> list:
+        raise NotImplementedError
+
+    # ---- 题库注册表（管理员界面；空题库/空板块也能持久化）----
+    def list_exam_banks(self, user_id=None, include_all=False, public_only=False) -> list:
+        raise NotImplementedError
+
+    def get_exam_bank(self, exam_type, owner_id=None, user_id=None) -> dict:
+        raise NotImplementedError
+
+    def upsert_exam_bank(self, bank: dict) -> None:
+        raise NotImplementedError
+
+    def delete_exam_bank(self, exam_type, owner_id) -> dict:
+        raise NotImplementedError
+
+    def list_exam_categories(self, exam_type=None, owner_id=None,
+                             user_id=None, include_all=False) -> list:
+        raise NotImplementedError
+
+    def upsert_exam_category(self, category: dict) -> None:
+        raise NotImplementedError
+
+    def delete_exam_category(self, exam_type, owner_id, category) -> None:
+        raise NotImplementedError
+
+    def backfill_exam_registry(self) -> dict:
+        raise NotImplementedError
+
+    def delete_user_data(self, user_id) -> dict:
+        raise NotImplementedError
+
+    def export_exam_bank_data(self, exam_type, owner_id) -> dict:
+        raise NotImplementedError
+
+    def export_user_data(self, user_id) -> dict:
         raise NotImplementedError
 
     # ---- 案例题 ----
@@ -727,6 +792,40 @@ class SQLiteDataAccess(DataAccess):
             if "subject_key" not in {row[1] for row in cur.fetchall()}:
                 cur.execute("ALTER TABLE case_studies ADD COLUMN subject_key TEXT NOT NULL DEFAULT ''")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_case_studies_subject ON case_studies(subject_key)")
+
+            # ---- 题库注册表（管理员界面）：空题库/空板块也有实体 ----
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS exam_banks (
+                    id TEXT PRIMARY KEY,
+                    exam_type TEXT NOT NULL,
+                    owner_id TEXT NOT NULL DEFAULT '__public__',
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    sort_order INTEGER DEFAULT 0,
+                    exam_config TEXT DEFAULT '',
+                    is_active INTEGER DEFAULT 1,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS exam_categories (
+                    id TEXT PRIMARY KEY,
+                    exam_type TEXT NOT NULL,
+                    owner_id TEXT NOT NULL DEFAULT '__public__',
+                    category TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    sort_order INTEGER DEFAULT 0,
+                    created_at TEXT
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_exam_banks_owner ON exam_banks(owner_id)")
+            cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uniq_exam_banks_owner_type
+                           ON exam_banks(owner_id, exam_type)""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_exam_categories_owner_type
+                           ON exam_categories(owner_id, exam_type)""")
+            cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS uniq_exam_categories_owner_type_cat
+                           ON exam_categories(owner_id, exam_type, category)""")
 
             # ---- 存量旧库守卫 ----
             # 若拿到的是改造前的旧库（questions 没有 owner_id / 还是 config 表），
@@ -1321,17 +1420,48 @@ class SQLiteDataAccess(DataAccess):
         finally:
             conn.close()
 
-    def count_questions(self, owner_id=None, exam_type=None) -> int:
-        """统计指定 owner 的题目数（owner_id=None 表示当前用户私有题库）"""
+    def count_questions(self, owner_id=None, exam_type=None, category=None) -> int:
+        """统计指定 owner 的题目数（owner_id=None 表示当前用户私有题库）
+
+        category 为板块短码（== 题目的 category 字段），供管理员后台展示每个板块的题目数。
+        """
         owner = self._owner(owner_id)
         conn = self._get_conn()
         try:
             cur = conn.cursor()
+            sql = "SELECT COUNT(*) FROM questions WHERE owner_id = ?"
+            params = [owner]
             if exam_type:
-                cur.execute("SELECT COUNT(*) FROM questions WHERE owner_id = ? AND exam_type = ?", (owner, exam_type))
-            else:
-                cur.execute("SELECT COUNT(*) FROM questions WHERE owner_id = ?", (owner,))
+                sql += " AND exam_type = ?"
+                params.append(exam_type)
+            if category:
+                sql += " AND category = ?"
+                params.append(category)
+            cur.execute(sql, tuple(params))
             return int(cur.fetchone()[0])
+        finally:
+            conn.close()
+
+    def count_questions_by(self, *fields) -> dict:
+        """一次性分组统计题目数（管理后台批量展示用，避免逐用户/逐题库往返）。
+
+        fields 只能取 owner_id / exam_type / category：列名直接拼进 SQL，
+        必须白名单校验，不能让调用方传任意字符串。单字段返回 {值: 数量}，
+        多字段返回 {(值1, 值2, ...): 数量}。
+        """
+        allowed = ("owner_id", "exam_type", "category")
+        if not fields or any(f not in allowed for f in fields):
+            raise ValueError(f"count_questions_by 不支持的分组字段：{fields}")
+        cols = ", ".join(fields)
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(f"SELECT {cols}, COUNT(*) FROM questions GROUP BY {cols}")
+            out = {}
+            for row in cur.fetchall():
+                key = tuple(row[i] for i in range(len(fields)))
+                out[key[0] if len(key) == 1 else key] = int(row[-1])
+            return out
         finally:
             conn.close()
 
@@ -1384,27 +1514,347 @@ class SQLiteDataAccess(DataAccess):
             conn.close()
 
     def get_available_exam_types(self, user_id=None) -> list:
-        """获取可见题库中所有 exam_type，返回 [(code, label), ...]"""
+        """获取可见题库，返回 [(code, label), ...]。
+
+        2026-12：题库清单 = 注册表 ∪ questions 里实际出现的 exam_type。
+        注册表让「已创建但还没导入题目的空题库」也出现在侧边栏；questions 那一路
+        保留是为了兼容历史库（注册表回填前的老数据）。
+        """
         from utils.data_manager import EXAM_TYPE_LABELS
         uid = self._uid(user_id)
         conn = self._get_conn()
         try:
             cur = conn.cursor()
+            types = set()
+            # 注册表优先；若库还没跑注册表 DDL，静默退回老路径，不让应用起不来
+            try:
+                cur.execute(
+                    "SELECT exam_type, name FROM exam_banks "
+                    "WHERE is_active = 1 AND (owner_id = ? OR owner_id = ?) "
+                    "AND exam_type IS NOT NULL AND exam_type != ''",
+                    (PUBLIC_OWNER, uid)
+                )
+                registered = {row["exam_type"]: row["name"] for row in cur.fetchall()}
+            except Exception:
+                registered = {}
             cur.execute(
                 "SELECT DISTINCT exam_type FROM questions "
                 "WHERE exam_type IS NOT NULL AND exam_type != '' AND (owner_id = ? OR owner_id = ?)",
                 (PUBLIC_OWNER, uid)
             )
-            types = [row["exam_type"] for row in cur.fetchall()]
+            types = {row["exam_type"] for row in cur.fetchall()} | set(registered)
             result = []
             for t in sorted(types):
-                result.append((t, EXAM_TYPE_LABELS.get(t, t)))
+                label = registered.get(t) or EXAM_TYPE_LABELS.get(t, t)
+                result.append((t, label))
             return result
         finally:
             conn.close()
 
     def get_questions_by_exam_type(self, exam_type, user_id=None) -> list:
         return self.get_questions_by_type("", exam_type, user_id)
+
+    # ---------- 题库注册表（管理员界面）----------
+
+    def list_exam_banks(self, user_id=None, include_all=False, public_only=False) -> list:
+        """可见题库列表；include_all=True 供管理员查看全部用户题库。
+
+        public_only=True 只返回 owner_id='__public__' 的基础题库（管理后台专用）。
+        """
+        uid = self._uid(user_id)
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            if public_only:
+                cur.execute(
+                    "SELECT * FROM exam_banks WHERE owner_id = ? "
+                    "ORDER BY sort_order, exam_type", (PUBLIC_OWNER,)
+                )
+            elif include_all:
+                cur.execute("SELECT * FROM exam_banks ORDER BY sort_order, exam_type")
+            else:
+                cur.execute(
+                    "SELECT * FROM exam_banks WHERE owner_id = ? OR owner_id = ? "
+                    "ORDER BY sort_order, exam_type",
+                    (PUBLIC_OWNER, uid)
+                )
+            return [dict(row) for row in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def get_exam_bank(self, exam_type, owner_id=None, user_id=None) -> dict:
+        """取一个题库；owner_id 为 None 时按当前可见范围找（公共优先）。"""
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            if owner_id is not None:
+                cur.execute(
+                    "SELECT * FROM exam_banks WHERE exam_type = ? AND owner_id = ?",
+                    (exam_type, owner_id)
+                )
+            else:
+                uid = self._uid(user_id)
+                cur.execute(
+                    "SELECT * FROM exam_banks WHERE exam_type = ? "
+                    "AND (owner_id = ? OR owner_id = ?) "
+                    "ORDER BY CASE WHEN owner_id = ? THEN 0 ELSE 1 END LIMIT 1",
+                    (exam_type, PUBLIC_OWNER, uid, PUBLIC_OWNER)
+                )
+            row = cur.fetchone()
+            return dict(row) if row else {}
+        finally:
+            conn.close()
+
+    def upsert_exam_bank(self, bank: dict) -> None:
+        """新建/覆盖题库注册行（考试配置整体替换）。"""
+        exam_type = (bank.get("exam_type") or "").strip()
+        owner_id = bank.get("owner_id") or PUBLIC_OWNER
+        if not exam_type:
+            raise ValueError("exam_type 不能为空")
+        now = datetime.now().isoformat()
+        row_id = bank.get("id") or bank_registry_id(owner_id, exam_type)
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT OR REPLACE INTO exam_banks "
+                "(id, exam_type, owner_id, name, description, sort_order, exam_config, "
+                " is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (row_id, exam_type, owner_id, bank.get("name") or exam_type,
+                 bank.get("description") or "", int(bank.get("sort_order") or 0),
+                 bank.get("exam_config") or "", int(bank.get("is_active", 1)),
+                 bank.get("created_at") or now, now)
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def delete_exam_bank(self, exam_type, owner_id) -> dict:
+        """只删除指定 owner 的基础题库自身数据；**绝不动用户数据**。
+
+        2026-12-10 用户口径：「用户一旦拥有基础库，就和基础库斩断关联，即便删除
+        基础库也不影响用户数据；除非用户自己在自己的题库里删」。因此这里只删
+        questions / case_studies / exam_categories / exam_banks 中 owner_id +
+        exam_type 匹配的行。
+
+        🩸 旧实现曾按 exam_type 删 question_stats / wrong_questions / answer_records /
+        exam_records / mock_exam_records / study_records / drafts —— 那会连带清掉
+        **所有用户**在该 exam_type（含其私人题）上的答题痕迹，属于跨用户误删。
+        用户记录里的 question_id 变成「已下架题目」由页面层显示占位，不在这里删除。
+        """
+        conn = self._get_conn()
+        counts = {}
+        try:
+            cur = conn.cursor()
+            for table in ("questions", "case_studies", "exam_categories", "exam_banks"):
+                cur.execute(
+                    f"DELETE FROM {table} WHERE owner_id = ? AND exam_type = ?",
+                    (owner_id, exam_type)
+                )
+                counts[table] = cur.rowcount
+            self._increment_questions_version_in_conn(conn)
+            conn.commit()
+            return counts
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def list_exam_categories(self, exam_type=None, owner_id=None,
+                             user_id=None, include_all=False) -> list:
+        """板块列表；include_all=True 供管理员跨用户查看。"""
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            sql = "SELECT * FROM exam_categories WHERE 1=1"
+            params = []
+            if not include_all:
+                uid = self._uid(user_id)
+                sql += " AND (owner_id = ? OR owner_id = ?)"
+                params.extend([PUBLIC_OWNER, uid])
+            if exam_type is not None:
+                sql += " AND exam_type = ?"
+                params.append(exam_type)
+            if owner_id is not None:
+                sql += " AND owner_id = ?"
+                params.append(owner_id)
+            sql += " ORDER BY sort_order, category"
+            cur.execute(sql, tuple(params))
+            return [dict(row) for row in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def upsert_exam_category(self, category: dict) -> None:
+        exam_type = (category.get("exam_type") or "").strip()
+        cat = (category.get("category") or "").strip()
+        owner_id = category.get("owner_id") or PUBLIC_OWNER
+        if not exam_type or not cat:
+            raise ValueError("exam_type 与 category 均不能为空")
+        row_id = category.get("id") or category_registry_id(owner_id, exam_type, cat)
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT OR REPLACE INTO exam_categories "
+                "(id, exam_type, owner_id, category, name, sort_order, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (row_id, exam_type, owner_id, cat,
+                 category.get("name") or cat, int(category.get("sort_order") or 0),
+                 category.get("created_at") or datetime.now().isoformat())
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def delete_exam_category(self, exam_type, owner_id, category) -> None:
+        """删除板块注册行（不删题；题目要换板块请用导入覆盖）。"""
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "DELETE FROM exam_categories "
+                "WHERE exam_type = ? AND owner_id = ? AND category = ?",
+                (exam_type, owner_id, category)
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def backfill_exam_registry(self) -> dict:
+        """从现有题目/案例回填注册表（幂等，不覆盖已有名称与考试配置）。
+
+        只补缺不覆盖，保证管理员手工改过的显示名、排序、考试规则不会被回填冲掉。
+        「案例题」是系统伪板块，不注册成知识板块。
+        """
+        from utils.data_manager import EXAM_TYPE_LABELS
+        conn = self._get_conn()
+        result = {"banks_added": 0, "categories_added": 0}
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT DISTINCT exam_type, owner_id FROM questions "
+                        "WHERE exam_type IS NOT NULL AND exam_type != ''")
+            pairs = {(r["exam_type"], r["owner_id"] or PUBLIC_OWNER)
+                     for r in cur.fetchall()}
+            cur.execute("SELECT DISTINCT exam_type, owner_id FROM case_studies "
+                        "WHERE exam_type IS NOT NULL AND exam_type != ''")
+            pairs |= {(r["exam_type"], r["owner_id"] or PUBLIC_OWNER)
+                      for r in cur.fetchall()}
+            now = datetime.now().isoformat()
+            for exam_type, owner_id in sorted(pairs):
+                cur.execute(
+                    "INSERT OR IGNORE INTO exam_banks "
+                    "(id, exam_type, owner_id, name, description, sort_order, exam_config, "
+                    " is_active, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, '', 0, '', 1, ?, ?)",
+                    (bank_registry_id(owner_id, exam_type), exam_type, owner_id,
+                     EXAM_TYPE_LABELS.get(exam_type, exam_type), now, now)
+                )
+                result["banks_added"] += cur.rowcount
+
+                cur.execute("SELECT DISTINCT category FROM questions "
+                            "WHERE exam_type = ? AND owner_id = ? "
+                            "AND category IS NOT NULL AND category != '' AND category != '案例题' "
+                            "ORDER BY category",
+                            (exam_type, owner_id))
+                cats = [r["category"] for r in cur.fetchall()]
+                for i, cat in enumerate(cats):
+                    cur.execute(
+                        "INSERT OR IGNORE INTO exam_categories "
+                        "(id, exam_type, owner_id, category, name, sort_order, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (category_registry_id(owner_id, exam_type, cat),
+                         exam_type, owner_id, cat, cat, i, now)
+                    )
+                    result["categories_added"] += cur.rowcount
+            conn.commit()
+            return result
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def export_exam_bank_data(self, exam_type, owner_id) -> dict:
+        """导出某题库自身的行，供删除前留档（JSON 可审计、可恢复）。
+
+        2026-12-10：删除范围收窄到公共侧后，备份也只覆盖会被删的四张表；
+        用户数据表（统计/错题/流水/考试/草稿）不会被删，自然不需要导出。
+        """
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            out = {}
+            for table in ("exam_banks", "exam_categories", "questions", "case_studies"):
+                cur.execute(
+                    f"SELECT * FROM {table} WHERE owner_id = ? AND exam_type = ?",
+                    (owner_id, exam_type)
+                )
+                out[table] = [dict(row) for row in cur.fetchall()]
+            return out
+        finally:
+            conn.close()
+
+    def export_user_data(self, user_id) -> dict:
+        """导出某用户的全部行，供删除前留档。"""
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            out = {}
+            for table in ("users", "user_devices", "user_config"):
+                cur.execute(f"SELECT * FROM {table} WHERE user_id = ?", (user_id,))
+                out[table] = [dict(row) for row in cur.fetchall()]
+            for table in ("questions", "case_studies", "exam_banks", "exam_categories"):
+                cur.execute(f"SELECT * FROM {table} WHERE owner_id = ?", (user_id,))
+                out[table] = [dict(row) for row in cur.fetchall()]
+            for table in ("question_stats", "wrong_questions", "answer_records",
+                          "exam_records", "mock_exam_records", "study_records", "drafts"):
+                cur.execute(f"SELECT * FROM {table} WHERE user_id = ?", (user_id,))
+                out[table] = [dict(row) for row in cur.fetchall()]
+            return out
+        finally:
+            conn.close()
+
+    def delete_user_data(self, user_id) -> dict:
+        """彻底删除一个用户及其全部数据（管理员专用，调用方必须二次确认）。
+
+        覆盖：私人题库/案例/题库注册/板块注册/统计/错题/流水/记录/草稿/配置/设备/账号。
+        """
+        if not user_id:
+            raise ValueError("user_id 不能为空")
+        conn = self._get_conn()
+        counts = {}
+        try:
+            cur = conn.cursor()
+            by_owner = ("questions", "case_studies", "exam_banks", "exam_categories")
+            by_user = ("question_stats", "wrong_questions", "answer_records",
+                       "exam_records", "mock_exam_records", "study_records",
+                       "drafts", "user_config", "user_devices")
+            for table in by_owner:
+                cur.execute(f"DELETE FROM {table} WHERE owner_id = ?", (user_id,))
+                counts[table] = cur.rowcount
+            for table in by_user:
+                cur.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+                counts[table] = cur.rowcount
+            cur.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+            counts["users"] = cur.rowcount
+            self._increment_questions_version_in_conn(conn)
+            conn.commit()
+            return counts
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     # ---------- 案例题 ----------
 
@@ -2739,6 +3189,80 @@ class SQLiteDataAccess(DataAccess):
             return [dict(row) for row in cur.fetchall()]
         finally:
             conn.close()
+
+    @staticmethod
+    def _stat_day(value) -> str:
+        """把时间字段归一成 'YYYY-MM-DD'；兼容 ISO 文本与 Unix 秒串。
+
+        库里两种格式并存：users.created_at / answer_records.timestamp 是
+        'YYYY-MM-DDTHH:MM:SS...'，study_records.start_time 有历史数据是 Unix 秒串。
+        """
+        if value is None or value == "":
+            return ""
+        s = str(value)
+        if re.match(r"^\d{4}-\d{2}-\d{2}", s):
+            return s[:10]
+        try:
+            return datetime.fromtimestamp(float(s)).strftime("%Y-%m-%d")
+        except (ValueError, OSError, OverflowError):
+            return ""
+
+    def get_admin_overview_stats(self, days=14) -> dict:
+        """管理后台概览的只读统计：用户增长 + 答题使用（SQLite / PG 共用）。
+
+        为什么日期聚合放在 Python 而不是 SQL：SQLite 的 substr/date 与 Postgres
+        的方言不同，而这张表的时间是文本（且部分历史值为 Unix 秒串）。先把原始
+        时间取回，用 _stat_day() 统一归一，两边结果才一致。
+        """
+        days = max(1, min(int(days or 14), 90))
+        today = datetime.now().date()
+        labels = [(today - timedelta(days=days - 1 - i)).isoformat()
+                  for i in range(days)]
+        cutoff = labels[0]
+
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT created_at FROM users")
+            created = [self._stat_day(r[0]) for r in cur.fetchall()]
+            cur.execute("SELECT COUNT(*) FROM answer_records")
+            answers_total = int(cur.fetchone()[0] or 0)
+            cur.execute(
+                "SELECT user_id, timestamp FROM answer_records WHERE timestamp >= ?",
+                (cutoff,),
+            )
+            recent = [(str(r[0] or ""), self._stat_day(r[1])) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+        def _in_window(day: str, n: int) -> bool:
+            d = (today - timedelta(days=n - 1)).isoformat()
+            return bool(day) and d <= day <= today.isoformat()
+
+        new_by_day = {d: 0 for d in labels}
+        for day in created:
+            if day in new_by_day:
+                new_by_day[day] += 1
+        ans_by_day = {d: 0 for d in labels}
+        for _, day in recent:
+            if day in ans_by_day:
+                ans_by_day[day] += 1
+
+        return {
+            "days": days,
+            "dates": labels,
+            "new_users": [new_by_day[d] for d in labels],
+            "answers": [ans_by_day[d] for d in labels],
+            "users_total": len(created),
+            "users_new_today": sum(1 for d in created if d == today.isoformat()),
+            "users_new_7d": sum(1 for d in created if _in_window(d, 7)),
+            "users_new_30d": sum(1 for d in created if _in_window(d, 30)),
+            "active_today": len({u for u, d in recent if d == today.isoformat()}),
+            "active_7d": len({u for u, d in recent if _in_window(d, 7)}),
+            "answers_today": sum(1 for _, d in recent if d == today.isoformat()),
+            "answers_7d": sum(1 for _, d in recent if _in_window(d, 7)),
+            "answers_total": answers_total,
+        }
 
     def upsert_user(self, user_id, username=None, password_hash=None,
                     role="user", display_name=None) -> None:

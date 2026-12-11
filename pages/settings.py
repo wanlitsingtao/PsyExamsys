@@ -14,7 +14,7 @@ from utils.data_manager import (
     load_config, save_config, load_questions, import_questions, clear_questions,
     count_questions, get_question_count, backup_data,
     load_case_studies, save_case_studies, clear_exam_records, invalidate_rerun_cache,
-    get_available_exam_types,
+    get_available_exam_types, get_exam_subjects, resolve_mock_rule, MOCK_RULE_FIELDS,
     EXAM_TYPE_LABELS, DEFAULT_EXAM_TYPE,
 )
 from utils.account_manager import is_admin, list_users, ROLE_ADMIN
@@ -386,6 +386,47 @@ def _show_tab_users():
 # 系统设置
 # ============================
 
+_MOCK_FIELD_LABELS = {
+    "time_minutes": ("考试时长（分钟）", 10, 300, 5),
+    "single_count": ("单选题数", 0, 300, 1),
+    "single_score": ("单选每题分值", 0.0, 10.0, 0.1),
+    "multi_count": ("多选题数", 0, 200, 1),
+    "multi_score": ("多选每题分值", 0.0, 10.0, 0.1),
+    "judge_count": ("判断题数", 0, 200, 1),
+    "judge_score": ("判断每题分值", 0.0, 10.0, 0.1),
+    "indefinite_count": ("案例小问数", 0, 200, 1),
+    "indefinite_score": ("案例每问分值", 0.0, 10.0, 0.1),
+}
+
+
+def _mock_rule_form_fields(config, exam_type):
+    """在 st.form 内渲染当前题库各科的模拟考试规则，返回 {subject: {field: value}}。
+
+    🩸 必须放在 cfg_system_form 同一表单内；切题库会整页重跑，科目集合随之重建。
+    覆盖值只含 MOCK_RULE_FIELDS（题数/分值/时长），categories 等结构字段不暴露。
+    """
+    out = {}
+    for subject in get_exam_subjects(exam_type):
+        base = resolve_mock_rule(subject, exam_type, config)
+        with st.expander(f"📝 {base.get('name') or subject}", expanded=False):
+            out[subject] = {}
+            left, right = st.columns(2)
+            for idx, field in enumerate(MOCK_RULE_FIELDS):
+                label, lo, hi, step = _MOCK_FIELD_LABELS[field]
+                default = base.get(field, lo)
+                # float 字段用 float 输入，int 字段用 int 输入，避免 0.0/0 混写
+                widget = (left if idx % 2 == 0 else right).number_input(
+                    label,
+                    min_value=float(lo) if isinstance(lo, float) else lo,
+                    max_value=float(hi) if isinstance(hi, float) else hi,
+                    value=float(default) if isinstance(lo, float) else int(default or 0),
+                    step=step,
+                    key=f"cfg_mock_{subject}_{field}",
+                )
+                out[subject][field] = widget
+    return out
+
+
 def _show_tab_config():
     """系统设置标签页（配置按用户隔离，改的是你自己的设置）
 
@@ -462,6 +503,12 @@ def _show_tab_config():
             key="cfg_consol_total")
 
         st.markdown("---")
+        st.markdown("**模拟考试设置**")
+        st.markdown("按当前题库的科目分别调整题数、分值和时长；默认取系统内置的真实试卷规则，"
+                    "改动只保存在你自己的配置里。")
+        mock_overrides = _mock_rule_form_fields(config, st.session_state.get("exam_type", DEFAULT_EXAM_TYPE))
+
+        st.markdown("---")
         st.markdown("**错题本设置**")
         wrong_count = st.number_input(
             "每次提取错题数", min_value=10, max_value=200, value=config["wrongbook_extract_count"],
@@ -482,6 +529,8 @@ def _show_tab_config():
 
     if _submitted:
         config.update({
+            # 保留其他题库的科目覆盖，只更新当前题库展示的科目
+            "mock_rules": {**(config.get("mock_rules") or {}), **mock_overrides},
             "spec_per_round": spec_per_round,
             "spec_single_count": spec_single,
             "spec_multi_count": spec_multi,

@@ -971,6 +971,7 @@ _MOCK_ACTIVE_STATES = (
     "psychology", "counseling",
     "junior_psychology",  # legacy：旧初级单科模型，仅兼容历史状态
     "junior_basic", "junior_skill",
+    "__custom__",  # 管理员新建题库的单科模拟考
 )
 _MOCK_SUBJECT_LABELS = {
     "psychology": "心理学综合",
@@ -978,6 +979,7 @@ _MOCK_SUBJECT_LABELS = {
     "junior_psychology": "心理学综合",
     "junior_basic": "基础知识",
     "junior_skill": "操作技能",
+    "__custom__": "自定义题库",
 }
 
 
@@ -1211,6 +1213,7 @@ st.sidebar.markdown("---")
 menu_items = {
     "首页": "🏠",
     "专项训练": "🎯",
+    "综合训练": "📚",
     "模拟考试": "📝",
     "巩固练习": "🔁",
     "错题本": "📕",
@@ -1253,29 +1256,32 @@ def _nav_label(key: str) -> str:
         return f"{icon} {key}{wrong_badge}"
     return f"{icon} {key}"
 
-# 游客：巩固练习/错题本/助记助学/配置管理置灰不可点；
+# 游客：巩固练习/错题本/助记助学/配置管理隐藏不可用；
 # 首页、专项训练、模拟考试仍可用，且题目可见性已由 set_public_only 收窄为公共题库。
 GUEST_DISABLED_NAV = {"巩固练习", "错题本", "助记助学", "配置管理"}
 
+# 恢复侧边栏 radio（2026-12-10）：此前为了给游客「逐项置灰」临时改成按钮，
+# 但 radio 不支持逐项 disabled。改为游客直接隐藏受限模块，既能保持单选按钮的
+# 原生交互和紧凑样式，也不影响游客可用范围。
+GUEST_VISIBLE_NAV = [k for k in nav_keys if k not in GUEST_DISABLED_NAV]
+visible_nav = nav_keys if IS_BOUND_USER else GUEST_VISIBLE_NAV
+
 nav_key_from_button = st.session_state.pop("nav_to", None)
-if nav_key_from_button:
-    st.session_state.nav = nav_key_from_button
 selected_key = st.session_state.get("nav", "首页")
-if selected_key not in nav_keys:
-    selected_key = "首页"
-if not IS_BOUND_USER and selected_key in GUEST_DISABLED_NAV:
-    selected_key = "专项训练"
+if selected_key not in visible_nav:
+    # 游客落到被隐藏的模块时，退回到第一个可用模块（首页）
+    selected_key = visible_nav[0] if visible_nav else "首页"
+if nav_key_from_button in visible_nav:
+    selected_key = nav_key_from_button
+# 先写入 session_state，再实例化 radio：这样 nav_to 快速跳转下一帧一定生效
+# （radio 绑定同一 key 后，index 参数会被已有 state 覆盖，不能只靠 index 跳转）
 st.session_state.nav = selected_key
 
-for _k in nav_keys:
-    _disabled = (not IS_BOUND_USER and _k in GUEST_DISABLED_NAV)
-    if st.sidebar.button(
-        _nav_label(_k), key=f"nav_btn_{_k}", use_container_width=True,
-        disabled=_disabled,
-        type="primary" if (not _disabled and _k == selected_key) else "secondary",
-    ):
-        st.session_state.nav = _k
-        st.rerun()
+st.sidebar.radio(
+    "导航", visible_nav, key="nav",
+    index=visible_nav.index(selected_key) if selected_key in visible_nav else 0,
+    format_func=_nav_label,
+)
 
 if not IS_BOUND_USER:
     st.sidebar.caption("🔒 绑定账号后可解锁巩固练习、错题本、助记助学与配置管理。")
@@ -1519,6 +1525,9 @@ if selected_key == "首页":
 elif selected_key == "专项训练":
     from pages.specialized import show_specialized
     show_specialized()
+elif selected_key == "综合训练":
+    from pages.comprehensive import show_comprehensive
+    show_comprehensive()
 elif selected_key == "模拟考试":
     from pages.mock_exam import show_mock_exam
     show_mock_exam()

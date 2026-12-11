@@ -6,6 +6,7 @@
   全系统只连一个库 data/exmsys.db，不再有「每用户一个 db 文件」。
   用户隔离靠 DataAccess 内部的 user_id / owner_id，路由由 set_current_user() 完成。
 """
+import json
 import os
 import random
 import shutil
@@ -13,7 +14,10 @@ import time
 from pathlib import Path
 from datetime import datetime
 
-from utils.data_access import get_data_access, SQLITE_DB, PUBLIC_OWNER
+from utils.data_access import (
+    get_data_access, SQLITE_DB, PUBLIC_OWNER, DEFAULT_BANK_EXAM_CONFIG,
+    bank_registry_id, category_registry_id,
+)
 
 # 延迟初始化的 DAO 对象（单库，进程内单例）
 _dao = None
@@ -178,6 +182,8 @@ DRAFTS_DIR = DATA_DIR / "drafts"
 # 题库类型映射（短码 → 显示名）
 EXAM_TYPE_LABELS = {
     "心理学会咨询师四级": "心理学会咨询师四级",
+    "心理学会咨询师三级": "心理学会咨询师三级",
+    "心理协会咨询师初级": "心理协会咨询师初级",
 }
 
 # 默认题库
@@ -207,10 +213,25 @@ DEFAULT_CONFIG = {
     # 先按 4 级优先级选、再按题型排序显示，**各题型数量由题库实况决定**，
     # 因此只配总题数（上限截断），不配各题型配额。
     "consol_per_round": 60,
+    # 模拟考试规则（v2.9.26）：按 subject_key 存用户对各科规则的覆盖值。
+    # 默认 {} = 全部走系统内置真实试卷（MOCK_EXAM_CONFIG / 题库注册 exam_config）。
+    # 结构：{"psychology": {"single_count": 150, ...}, ...}
+    "mock_rules": {},
     "wrongbook_extract_count": 50,
     "retention_days_threshold": 5,
     "last_import_files": [],
 }
+
+# 模拟考试允许用户在配置管理里覆盖的数值字段。
+# 🩸 categories（抽题板块映射）刻意不开放：它决定初级两科能否串题，
+# 属题库结构而非"考试规则"，误改会导致卷面错乱。
+MOCK_RULE_FIELDS = (
+    "time_minutes",
+    "single_count", "single_score",
+    "multi_count", "multi_score",
+    "judge_count", "judge_score",
+    "indefinite_count", "indefinite_score",
+)
 
 
 def get_retention_threshold():
@@ -320,6 +341,70 @@ MOCK_EXAM_CONFIG = {
 }
 
 
+def get_mock_exam_config(subject_key, exam_type=None):
+    """解析模拟考科目配置：内置真实试卷优先，新题库读注册表 exam_config。
+
+    · 现有三个题库（四级 / 三级 / 初级）继续走 MOCK_EXAM_CONFIG，行为完全不变；
+    · 管理员新建的题库用伪科目 "__custom__"，配置来自 exam_banks.exam_config；
+    · 找不到配置返回 None，由调用方按老路径兜底。
+    """
+    if subject_key in MOCK_EXAM_CONFIG:
+        return MOCK_EXAM_CONFIG[subject_key]
+    if subject_key != "__custom__" or not exam_type:
+        return None
+    try:
+        bank = get_exam_bank(exam_type)
+        raw = (bank or {}).get("exam_config") or ""
+        data = json.loads(raw) if raw else {}
+        if not isinstance(data, dict) or not data:
+            return None
+        cfg = dict(DEFAULT_BANK_EXAM_CONFIG)
+        cfg.update(data)
+        cfg["name"] = bank.get("name") or exam_type
+        return cfg
+    except Exception:
+        return None
+
+
+def get_exam_subjects(exam_type=None):
+    """当前题库要渲染的模拟考科目列表（旧题库保持原行为）。"""
+    if exam_type == "心理协会咨询师初级":
+        return ["junior_basic", "junior_skill"]
+    if get_mock_exam_config("__custom__", exam_type):
+        return ["__custom__"]
+    # 四级与三级沿用两科制；未知题库也按两科兜底，避免改动既有 UI 行为
+    return ["psychology", "counseling"]
+
+
+def get_default_bank_exam_config(categories=None):
+    """新建题库的默认考试规则（返回可直接 json.dumps 的 dict）。"""
+    cfg = dict(DEFAULT_BANK_EXAM_CONFIG)
+    cfg["categories"] = list(categories or [])
+    return cfg
+
+
+def resolve_mock_rule(subject_key, exam_type=None, config=None):
+    """模拟考试最终规则：系统默认（内置试卷 / 题库注册） + 用户个人覆盖。
+
+    v2.9.26：模拟考试规则开放到用户「配置管理」。这里统一收口，供
+    mock_exam.py 的 _exam_cfg 调用，保证开始页 / 答题页 / 计分页读同一份。
+      · 底：内置 MOCK_EXAM_CONFIG（四级/初级真实试卷）或题库注册 exam_config；
+      · 覆盖：config["mock_rules"][subject_key] 中 MOCK_RULE_FIELDS 的数值字段；
+      · 不覆盖：categories（题库结构）、name、case_count 等展示/结构字段。
+    """
+    base = get_mock_exam_config(subject_key, exam_type)
+    if not base:
+        base = MOCK_EXAM_CONFIG.get(subject_key, {})
+    cfg = dict(base)
+    rules = (config or {}).get("mock_rules") or {}
+    override = rules.get(subject_key) or {}
+    if isinstance(override, dict):
+        for key in MOCK_RULE_FIELDS:
+            if key in override:
+                cfg[key] = override[key]
+    return cfg
+
+
 def ensure_dirs():
     """确保数据和备份目录存在"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -382,9 +467,26 @@ def clear_questions(owner_id=None, exam_type=None):
     return n
 
 
-def count_questions(owner_id=None, exam_type=None):
-    """统计指定 owner 的题目数（owner_id=PUBLIC_OWNER 可查公共题库）"""
-    return _get_dao().count_questions(owner_id=owner_id, exam_type=exam_type)
+def count_questions(owner_id=None, exam_type=None, category=None):
+    """统计指定 owner 的题目数（owner_id=PUBLIC_OWNER 可查公共题库）
+
+    category 为板块短码，用于管理员后台显示每个知识板块的题目数。
+    """
+    return _get_dao().count_questions(owner_id=owner_id, exam_type=exam_type,
+                                      category=category)
+
+
+def count_questions_by(*fields):
+    """一次性分组统计题目数（管理后台批量展示用）。
+
+    单字段返回 {值: 数量}，多字段返回 {(值1, 值2, ...): 数量}。
+    """
+    return _get_dao().count_questions_by(*fields)
+
+
+def get_admin_overview_stats(days=14):
+    """管理后台概览：用户增长 + 答题使用趋势（只读聚合）。"""
+    return _get_dao().get_admin_overview_stats(days=days)
 
 
 def get_question_count(exam_type=None):
@@ -410,13 +512,89 @@ def get_questions_by_type(question_type, exam_type=None):
 
 
 def get_available_exam_types():
-    """获取题库中所有可用的 exam_type，返回 [(code, label), ...] 列表"""
-    qs = load_questions()
-    types = set(q.get("exam_type", "") for q in qs if q.get("exam_type"))
-    result = []
-    for t in sorted(types):
-        label = EXAM_TYPE_LABELS.get(t, t)
-        result.append((t, label))
+    """获取可见题库 [(code, label), ...]：注册表 ∪ questions 里实际出现的题库。
+
+    注册表由管理员界面维护，因此「已建立但还没导入题目的空题库」也会出现。
+    DAO 侧对尚未跑注册表 DDL 的老库有兜底，不会让应用起不来。
+    """
+    return _get_dao().get_available_exam_types(user_id=_visible_user_id())
+
+
+# ============================
+# 题库注册表（管理员界面）
+# ============================
+
+def list_exam_banks(include_all=False, public_only=False):
+    """可见题库列表；include_all=True 仅管理员可用，列出所有用户创建的题库。
+
+    public_only=True 只返回公共基础题库，供管理后台使用（用户私人题库不归管理员管）。
+    """
+    return _get_dao().list_exam_banks(user_id=_visible_user_id(), include_all=include_all,
+                                      public_only=public_only)
+
+
+def get_exam_bank(exam_type, owner_id=None):
+    """取一个题库注册行（含考试配置），不存在返回 {}。"""
+    return _get_dao().get_exam_bank(exam_type, owner_id=owner_id,
+                                    user_id=_visible_user_id())
+
+
+def upsert_exam_bank(bank):
+    """新建/覆盖题库注册行。"""
+    result = _get_dao().upsert_exam_bank(bank)
+    _invalidate_version_cache()
+    invalidate_rerun_cache()
+    return result
+
+
+def delete_exam_bank(exam_type, owner_id):
+    """删除题库自身数据（题目/案例/板块/注册）；**用户数据一行不动**。
+
+    用户记录里指向这些题的 question_id 会变成「已下架题目」，由页面层显示占位。
+    """
+    result = _get_dao().delete_exam_bank(exam_type, owner_id)
+    _invalidate_version_cache()
+    invalidate_rerun_cache()
+    return result
+
+
+def list_exam_categories(exam_type=None, owner_id=None, include_all=False):
+    return _get_dao().list_exam_categories(
+        exam_type=exam_type, owner_id=owner_id,
+        user_id=_visible_user_id(), include_all=include_all)
+
+
+def upsert_exam_category(category):
+    return _get_dao().upsert_exam_category(category)
+
+
+def delete_exam_category(exam_type, owner_id, category):
+    return _get_dao().delete_exam_category(exam_type, owner_id, category)
+
+
+def backfill_exam_registry():
+    """把现有题库/板块补进注册表（幂等，不覆盖管理员改过的配置）。"""
+    result = _get_dao().backfill_exam_registry()
+    _invalidate_version_cache()
+    invalidate_rerun_cache()
+    return result
+
+
+def export_exam_bank_data(exam_type, owner_id):
+    """导出题库全部数据（删除前留档）。"""
+    return _get_dao().export_exam_bank_data(exam_type, owner_id)
+
+
+def export_user_data(user_id):
+    """导出用户全部数据（删除前留档）。"""
+    return _get_dao().export_user_data(user_id)
+
+
+def delete_user_data(user_id):
+    """彻底删除用户及其所有数据（管理员专用）。"""
+    result = _get_dao().delete_user_data(user_id)
+    _invalidate_version_cache()
+    invalidate_rerun_cache()
     return result
 
 

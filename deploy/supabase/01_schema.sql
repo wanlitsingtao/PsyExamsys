@@ -151,10 +151,51 @@ create table if not exists case_studies (
     title           text,
     background_id   text not null default '',
     question_count  integer default 0,
-    exam_type       text
+    exam_type       text,
+    subject_key     text not null default ''
 );
 comment on table  case_studies      is '案例背景。背景正文存在 title 列（历史命名，勿改）';
 comment on column case_studies.question_count is '该案例下的子题数量（缓存值，以 questions 表实际数据为准）';
+comment on column case_studies.subject_key is '模拟考科目隔离键（初级 junior_basic / junior_skill）；三级/四级为空字符串';
+
+-- ----------------------------------------------------------------------------
+--  3b. 题库注册表（管理员界面，2026-12）
+--  说明：questions 表只有 exam_type / category 两个文本字段，存不下「还没有题目
+--  的空题库 / 空板块」。这两张表只做注册与考试配置，不改变原有题目的归属逻辑：
+--    · exam_type 仍然是题目归属的唯一依据（与 questions.exam_type 逐字一致）
+--    · category  仍然是知识板块的唯一依据（与 questions.category 逐字一致）
+--    · owner_id  = '__public__' 公共题库，否则为创建者的 user_id
+--    · exam_config 存 JSON 考试规则；现有三个题库沿用 MOCK_EXAM_CONFIG，
+--      只有新建题库才从这里读取配置（见 data_manager.get_mock_exam_config）
+-- ----------------------------------------------------------------------------
+
+create table if not exists exam_banks (
+    id           text primary key,
+    exam_type    text not null,
+    owner_id     text not null default '__public__',
+    name         text not null,
+    description  text default '',
+    sort_order   integer default 0,
+    exam_config  text default '',
+    is_active    integer default 1,
+    created_at   text,
+    updated_at   text
+);
+comment on table exam_banks is '题库注册表：允许存在尚未导入题目的空题库；唯一键 (owner_id, exam_type)';
+comment on column exam_banks.exam_config is '考试规则 JSON（单选/多选/判断/案例数量与分值、时长、板块白名单），仅新建题库使用';
+
+create table if not exists exam_categories (
+    id          text primary key,
+    exam_type   text not null,
+    owner_id    text not null default '__public__',
+    category    text not null,
+    name        text not null,
+    sort_order  integer default 0,
+    created_at  text
+);
+comment on table exam_categories is '知识板块注册表：允许存在尚未导入题目的空板块；唯一键 (owner_id, exam_type, category)';
+comment on column exam_categories.category is '与 questions.category 逐字一致；导入时按此值回写题目';
+comment on column exam_categories.name     is '界面显示名，可与 category 不同';
 
 
 -- ============================================================================
@@ -263,6 +304,12 @@ create index if not exists idx_questions_case       on questions(case_study_id);
 create unique index if not exists uniq_questions_owner_md5 on questions(owner_id, md5);
 
 create index if not exists idx_case_studies_owner   on case_studies(owner_id);
+create index if not exists idx_case_studies_subject on case_studies(subject_key);
+
+create index if not exists idx_exam_banks_owner on exam_banks(owner_id);
+create unique index if not exists uniq_exam_banks_owner_type on exam_banks(owner_id, exam_type);
+create index if not exists idx_exam_categories_owner_type on exam_categories(owner_id, exam_type);
+create unique index if not exists uniq_exam_categories_owner_type_cat on exam_categories(owner_id, exam_type, category);
 
 create index if not exists idx_question_stats_user      on question_stats(user_id);
 create index if not exists idx_question_stats_exam_type on question_stats(exam_type);
@@ -329,9 +376,9 @@ declare
     needs_revoke boolean;
     tbls text[] := array[
         'users', 'user_devices', 'app_config', 'user_config',
-        'questions', 'case_studies', 'question_stats', 'wrong_questions',
-        'answer_records', 'exam_records', 'mock_exam_records',
-        'study_records', 'drafts'
+        'questions', 'case_studies', 'exam_banks', 'exam_categories',
+        'question_stats', 'wrong_questions', 'answer_records', 'exam_records',
+        'mock_exam_records', 'study_records', 'drafts'
     ];
 begin
     -- 只有 Supabase 才有 anon / authenticated（PostgREST 的两个匿名角色）
@@ -381,7 +428,7 @@ select setval(pg_get_serial_sequence('mock_exam_records', 'id'),
 
 
 -- ============================================================================
---  建库完成自检：应返回 13 行，每行 has_rls = t
+--  建库完成自检：应返回 15 行，每行 has_rls = t
 --  schema_name 列应等于第 0 节设置的目标 schema（psych_exm）——
 --  如果它显示 public，说明本脚本被逐条执行了，请重新整段执行。
 -- ============================================================================
@@ -396,7 +443,8 @@ select current_schema()                                       as schema_name,
  where n.nspname = current_schema()
    and c.relkind = 'r'
    and c.relname in ('users','user_devices','app_config','user_config',
-                     'questions','case_studies','question_stats','wrong_questions',
+                     'questions','case_studies','exam_banks','exam_categories',
+                     'question_stats','wrong_questions',
                      'answer_records','exam_records','mock_exam_records',
                      'study_records','drafts')
  order by c.relname;

@@ -11,12 +11,11 @@ import uuid
 import time
 from datetime import datetime
 from utils.data_manager import (
-    extract_questions_by_category, extract_questions, check_answer, get_answer_display,
+    extract_questions_by_category, check_answer, get_answer_display,
     batch_update_wrong_and_stats,
     get_all_categories, infer_category, get_question_stats,
     load_config, get_category_training_stats, load_question_stats,
     save_draft, load_drafts, delete_draft,
-    extract_case_questions, get_case_group_count,
     sync_session_identity, refresh_stats_cache_after_submit,
 )
 from utils.answer_card import render_answer_card, case_background_html
@@ -53,6 +52,13 @@ def show_specialized():
 
     # 初始化状态
     if "spec_state" not in st.session_state:
+        st.session_state.spec_state = "idle"
+
+    # 🩸 综合训练已独立成模块，但仍共用 spec_* 状态（答题引擎复用）。
+    # 从综合训练切到专项训练导航时，若 spec_mode=comprehensive，
+    # 必须当作空闲态回到专项训练开始页，否则会在专项页继续渲染综合训练的题。
+    if (st.session_state.spec_state in ("running", "finished")
+            and st.session_state.get("spec_mode") == "comprehensive"):
         st.session_state.spec_state = "idle"
 
     # 页面标题已移除（左侧栏已高亮当前模块，重复标题占屏且与主内容顶不齐）
@@ -93,27 +99,6 @@ def _show_spec_start(questions):
     spec_single = config.get("spec_single_count", 30)
     spec_multi = config.get("spec_multi_count", 20)
     spec_judge = config.get("spec_judge_count", 10)
-    comp_single = config.get("comp_single_count", 30)
-    comp_multi = config.get("comp_multi_count", 20)
-    comp_judge = config.get("comp_judge_count", 10)
-    # 综合训练案例题开关与案例个数（v2.8：布尔开关 + 案例个数配置）
-    comp_case_on = bool(config.get("comp_case_enabled", False))
-    comp_case_n = int(config.get("comp_case_count", 1) or 1)
-
-    # 综合训练统计数据（案例题计入，保证 total 与四个分项之和一致）
-    # 案例题按"案例个数"计（一个案例可含多道子题）
-    case_group_count = get_case_group_count(questions)
-    comp_total_all = sum(info["total"] for info in cats.values())
-    comp_actual_single = min(comp_single, sum(info["single"] for info in cats.values()))
-    comp_actual_multi = min(comp_multi, sum(info["multi"] for info in cats.values()))
-    comp_actual_judge = min(comp_judge, sum(info.get("judge", 0) for info in cats.values()))
-    comp_actual_case = min(comp_case_n, case_group_count) if comp_case_on else 0
-    comp_actual_total = comp_actual_single + comp_actual_multi + comp_actual_judge + comp_actual_case
-
-    # 综合训练答题统计（汇总所有板块）
-    comp_answered = sum(cs.get("answered", 0) for cs in cat_stats.values())
-    comp_correct = sum(cs.get("correct", 0) for cs in cat_stats.values())
-    comp_wrong = sum(cs.get("wrong", 0) for cs in cat_stats.values())
 
     # 将11个板块按顺序展示：基础理论6个 + 咨询实务5个
     cat_order = [
@@ -158,23 +143,11 @@ def _show_spec_start(questions):
     </style>
     """, unsafe_allow_html=True)
 
-    # 分两列展示选择卡片（综合训练 + 各知识板块）
+    # 分两列展示选择卡片（各知识板块；综合训练已独立为侧栏模块）
     col1, col2 = st.columns(2)
 
-    selected_mode = None  # "comprehensive" or category_name
+    selected_mode = None  # category_name
     idx = 0
-
-    # ---- 综合训练卡片（放在最前面） ----
-    with col1:
-        with st.container(border=True):
-            st.markdown("**📚 综合训练**")
-            st.caption(f"总 {comp_total_all} 题 | 已答 {comp_answered} 题 | 对 {comp_correct} 题 | 错 {comp_wrong} 题")
-            if st.button("🚀 开始综合训练",
-                        use_container_width=True,
-                        type="primary",
-                        key="spec_start_comprehensive"):
-                selected_mode = "comprehensive"
-    idx += 1
 
     # ---- 各知识板块卡片 ----
     for cat in available_cats:
@@ -210,10 +183,11 @@ def _show_spec_start(questions):
 
     st.markdown("---")
 
-    # ---- 历史草稿列表（如有，仅显示当前题库的草稿） ----
+    # ---- 历史草稿列表（只显示专项训练；综合训练草稿在独立模块里） ----
     _cur_exam_type = st.session_state.get("exam_type", "")
     drafts = [d for d in load_drafts("spec")
-              if not d.get("exam_type") or d.get("exam_type") == _cur_exam_type]
+              if d.get("mode", "specialized") != "comprehensive"
+              and (not d.get("exam_type") or d.get("exam_type") == _cur_exam_type)]
     if drafts:
         st.markdown("### 📂 未完成的训练（点击继续作答）")
         for draft in drafts:
@@ -238,77 +212,8 @@ def _show_spec_start(questions):
         st.markdown("---")
 
     # 处理选择
-    if selected_mode == "comprehensive":
-        _start_comprehensive(questions)
-    elif selected_mode:
+    if selected_mode:
         _start_specialized(questions, selected_mode)
-
-
-def _start_comprehensive(questions):
-    """开始综合训练（从全部模块随机抽题）
-
-    案例题：由配置项 `comp_case_enabled`（复选框）控制是否出。勾选时按
-    `comp_case_count` 抽 **N 个案例**（每个案例带出背景及其全部子题，
-    子题数不设限制）追加到卷末。
-    """
-    _clear_spec_show_ans()
-    config = load_config()
-
-    # 使用配置中的题数（默认 30单选 + 20多选 + 10判断 = 60题）
-    comp_single = config.get("comp_single_count", 30)
-    comp_multi = config.get("comp_multi_count", 20)
-    comp_judge = config.get("comp_judge_count", 10)
-
-    selected = extract_questions(
-        questions,
-        dan_count=comp_single,
-        duo_count=comp_multi,
-        pan_count=comp_judge,
-        indefinite_count=0,  # 案例题单独按"案例个数"抽取，见下
-        shuffle_types=False,
-    )
-
-    # 案例题：开关打开时按配置的案例个数抽取（每个案例的全部子题一起带出）
-    if config.get("comp_case_enabled", False):
-        _exam_type_c = st.session_state.get("exam_type", "心理学会咨询师四级")
-        case_n = int(config.get("comp_case_count", 1) or 1)
-        case_subs = extract_case_questions(case_n, exam_type=_exam_type_c, questions=questions)
-        if case_subs:
-            selected.extend(case_subs)
-
-    if not selected:
-        st.error("❌ 没有可用的题目")
-        st.session_state.spec_state = "idle"
-        return
-
-    session_id = str(uuid.uuid4())[:8]
-
-    single_end = sum(1 for q in selected if q["type"] == "single")
-    multi_end = single_end + sum(1 for q in selected if q["type"] == "multi")
-    judge_end = multi_end + sum(1 for q in selected if q["type"] == "judge")
-
-    # 预填不确定开关：历史标记为不确定的题目默认打开
-    _stats_c = load_question_stats(exam_type=st.session_state.get("exam_type", "心理学会咨询师四级"))
-    _pre_uncertain_c = {qid for qid, s in _stats_c.items() if s.get("self_uncertainty", 0) > 0}
-
-    st.session_state.spec_questions = selected
-    st.session_state.spec_current = 0
-    st.session_state.spec_answers = {}
-    st.session_state.spec_marked = set()
-    st.session_state.spec_uncertain = {q["id"] for q in selected if q["id"] in _pre_uncertain_c}
-    st.session_state.spec_state = "running"
-    st.session_state.spec_session_id = session_id
-    st.session_state.spec_last_auto_save = time.time()  # 自动保存计时起点
-    st.session_state.spec_category = "综合训练"
-    st.session_state.spec_confirm_submit = False
-    st.session_state.spec_type_boundaries = {
-        "single_end": single_end,
-        "multi_end": multi_end,
-        "judge_end": judge_end,
-    }
-    st.session_state.spec_mode = "comprehensive"
-    st.session_state.pop("spec_draft_id", None)  # 新训练清除旧草稿ID
-    st.rerun()
 
 
 def _start_specialized(questions, category):
