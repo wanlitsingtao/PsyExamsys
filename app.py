@@ -1260,18 +1260,24 @@ def _nav_label(key: str) -> str:
 # 首页、专项训练、模拟考试仍可用，且题目可见性已由 set_public_only 收窄为公共题库。
 GUEST_DISABLED_NAV = {"巩固练习", "错题本", "助记助学", "配置管理"}
 
-# 恢复侧边栏 radio（2026-12-10）：此前为了给游客「逐项置灰」临时改成按钮，
-# 但 radio 不支持逐项 disabled。改为游客直接隐藏受限模块，既能保持单选按钮的
-# 原生交互和紧凑样式，也不影响游客可用范围。
-GUEST_VISIBLE_NAV = [k for k in nav_keys if k not in GUEST_DISABLED_NAV]
-visible_nav = nav_keys if IS_BOUND_USER else GUEST_VISIBLE_NAV
+# 游客受限菜单：全部 8 项照常渲染，只是后 4 项「灰显不可点」（CSS + 逻辑双保险）。
+# 🩸 2026-12-14 恢复灰显：12-10 曾因 radio 不支持逐项 disabled 改成「隐藏受限项 +
+# 一段文字说明」，用户反馈与「置灰」约定不符（截图中只看到 4 项）。radio 前端每个选项
+# 都是同一个父容器下的 [data-baseweb="radio"] LABEL，后 4 项固定为受限模块，
+# 用 nth-of-type(n+5) + 侧栏/radio 作用域即可精准灰显，不动其余 radio（答题卡等）。
+# 逻辑层仍拦截越权选中（CSS pointer-events 只挡鼠标，挡不住 session_state 残留/键盘）。
+def _nav_allowed(key: str) -> bool:
+    return key in nav_keys and (IS_BOUND_USER or key not in GUEST_DISABLED_NAV)
+
+
+visible_nav = nav_keys  # 始终显示全部 8 项；受限项靠 CSS 灰显，不再从 options 里剔除
 
 nav_key_from_button = st.session_state.pop("nav_to", None)
 selected_key = st.session_state.get("nav", "首页")
-if selected_key not in visible_nav:
-    # 游客落到被隐藏的模块时，退回到第一个可用模块（首页）
-    selected_key = visible_nav[0] if visible_nav else "首页"
-if nav_key_from_button in visible_nav:
+if not _nav_allowed(selected_key):
+    # 游客落到受限模块时，退回到第一个可用模块（首页）
+    selected_key = nav_keys[0]
+if _nav_allowed(nav_key_from_button):
     selected_key = nav_key_from_button
 # 先写入 session_state，再实例化 radio：这样 nav_to 快速跳转下一帧一定生效
 # （radio 绑定同一 key 后，index 参数会被已有 state 覆盖，不能只靠 index 跳转）
@@ -1284,6 +1290,23 @@ st.sidebar.radio(
 )
 
 if not IS_BOUND_USER:
+    # CSS 灰显受限菜单项（radio 无原生逐项 disabled）：
+    # 浏览器实测 Streamlit 1.57 侧栏 radio 的 8 个选项都是同一父容器下的
+    # [data-baseweb="radio"] LABEL，后 4 项依次为 巩固练习/错题本/助记助学/配置管理，
+    # 故 :nth-of-type(n+5) 精准命中。限定 stSidebar + stRadio 作用域，避免误伤
+    # 答题卡等其它 radio。pointer-events:none 挡鼠标；逻辑层 _nav_allowed 挡越权选中。
+    st.sidebar.markdown("""
+<style>
+[data-testid="stSidebar"] [data-testid="stRadio"] [data-baseweb="radio"]:nth-of-type(n+5) {
+    opacity: 0.42 !important;
+    cursor: not-allowed !important;
+    pointer-events: none !important;
+}
+[data-testid="stSidebar"] [data-testid="stRadio"] [data-baseweb="radio"]:nth-of-type(n+5) input {
+    pointer-events: none !important;
+}
+</style>
+""", unsafe_allow_html=True)
     st.sidebar.caption("🔒 绑定账号后可解锁巩固练习、错题本、助记助学与配置管理。")
 
 st.sidebar.markdown("---")

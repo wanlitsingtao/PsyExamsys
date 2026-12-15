@@ -158,103 +158,77 @@ def _filter_number_questions(questions):
     return results
 
 
+# 人名速查白名单（2026-12-11 重构）
+#
+# 口径（用户确认）：「人名相关」的本质判据是**答案本身是不是人名**，
+# 而不是靠题干关键词去猜。旧实现用「选项都是 2-4 字纯中文 + 题干含
+# '提出的/的观点/…'」来猜，导致两类错误：
+#   - 误收：答案是概念词（大五人格维度「开放性/宜人性」、技术「联结」、
+#     群体现象「权益从众/群体极化」）却因题干含"提出的/观点"被收进来；
+#   - 漏收：答案明明是人名（罗杰斯/斯金纳/贝克），却因选项里混了个「罗洛·梅」
+#     （带间隔号不满足 2-4 字纯中文）或题干写成"主要代表人物/代表人物有"
+#     （不含"的代表人物"）而被排除。
+# 现在只要答案（多选拆开后）每一项都在下面的白名单里，就收录；否则跳过。
+# 白名单来自三库答案中实际出现过的全部人名（含音译、间隔号名、"XX等人"）。
+_KNOWN_PERSON_NAMES = {
+    # 精神分析 / 动力
+    '弗洛伊德', '荣格', '阿德勒', '克莱因', '科胡特', '弗洛姆', '霍妮',
+    '沙利文', '布根塔尔', '埃里克森', '艾里克森', '安娜',
+    # 行为 / 认知
+    '华生', '斯金纳', '巴甫洛夫', '班杜拉', '罗特', '贝克', '艾利斯',
+    '梅钦鲍姆', '埃利斯', '费斯汀格', '艾布拉姆森', '扎琼克', '托尔曼',
+    '加涅', '奥苏伯尔', '布鲁纳', '皮亚杰',
+    # 人本 / 存在
+    '马斯洛', '罗杰斯', '罗洛·梅', '戈尔达斯特', '戈尔德斯坦', '萨特',
+    '弗兰克尔', '柏格森', '布伯',
+    # 特质 / 测量
+    '卡特尔', '艾森克', '奥尔波特', '塞利格曼', '凯利', '勒温',
+    '福禄贝尔', '夸美纽斯', '孟子',
+    # 发展 / 教育 / 社会
+    '维果茨基', '维果斯基', '布朗芬布伦纳', '库利', '奥尔特曼', '马卡连柯',
+    '格拉斯', '卢森堡', '姜乾金', '肖水源', '刘贤臣等人', '霍尔',
+    '马西亚', '里斯曼', '威廉森', '本杰明', '库尔特', '斯蒂文',
+    '斯蒂文·芬克', '斯科特', '安德森', '格罗斯', '希波克拉底',
+}
+
+
+def _answer_names(q: dict) -> list:
+    """取一道题的答案文本列表（多选按选项键拆开，不拼成一句）。"""
+    opts = q.get("options", {})
+    ans_key = q.get("answer", "")
+    q_type = q.get("type", "single")
+    if not opts or not ans_key:
+        return []
+    if q_type == "multi" and len(ans_key) > 1:
+        return [str(opts.get(k, "")).strip() for k in ans_key if k in opts]
+    return [str(opts.get(ans_key, "")).strip()]
+
+
 def _filter_person_questions(questions):
+    """从题库中筛选人名题——判据是**答案本身是不是人名**（用户 2026-12-11 确认口径）。
+
+    答案（多选拆开后）每一项都在 `_KNOWN_PERSON_NAMES` 白名单里才收录。
+    这样概念答案不会被误收，答案是人名的题（哪怕选项含间隔号名、或题干措辞
+    是"主要代表人物有"）也不会被漏掉。
+
+    注：判断题（正确/错误）的答案天然不在白名单，自动排除。
     """
-    从题库中筛选人名相关题目。
-
-    筛选条件：
-    1. 所有选项都是 2-4 字纯中文（不含数字/符号/英文）
-    2. 题干含"谁提出的/谁创立的/编制者是"等人物关联关键词
-    """
-    who_keywords = [
-        '提出者', '创始人', '编制者', '创立者', '首创者',
-        '的心理学家', '的创始人是', '的教育家', '的思想家',
-        '的代表人物', '的倡导者', '的发现者',
-        # 边缘 case：问某概念的来源/出处
-        '出自（', '来自（',
-        # "明确这一概念的是" 等
-        '这一概念',
-        # "这是（  ）的观点"
-        '的观点',
-        # 缺漏 case：X 提出的 / X 提出了 Y / X 编制16PF
-        '提出的概念', '提出的', '提出了', '编制16PF',
-    ]
-
-    # 当题干已明确包含某个心理学家的名字时，问的一般是"WHAT"不是"WHO"
-    # 例如："弗洛伊德提出的性心理发展阶段包括" → 答案不是人名
-    _known_psych_names_in_question = [
-        '弗洛伊德', '荣格', '阿德勒', '马斯洛', '罗杰斯', '华生',
-        '斯金纳', '班杜拉', '皮亚杰', '维果茨基', '维果斯基',
-        '埃里克森', '艾里克森', '巴甫洛夫', '塞利格曼', '卡特尔',
-        '艾森克', '奥尔波特', '希波克拉底', '格罗斯', '斯蒂文',
-        '斯蒂文·芬克', '布朗芬布伦纳', '霍尔', '斯科特', '安德森',
-        '马西亚', '里斯曼', '威廉森', '本杰明', '库尔特', '贝克',
-        '埃利斯', '梅肯鲍姆', '罗杰斯',
-    ]
-
-    # 排除词：选项为概念词（非人名）时，即使命题含关键词也不收录
-    exclude_options = {
-        '正确', '错误',  # 判断题
-    }
-
-    # 概念后缀词：选项以这些词结尾时不是人名（如 准备阶段/介绍阶段）
-    concept_suffixes = (
-        '阶段', '类型', '特质', '原则', '能力', '关系', '倾向',
-        '过程', '因素', '系统', '障碍', '技术', '方式', '反应',
-        '功能', '品质', '发展', '冲突', '作用', '方法', '距离',
-    )
-
     results = []
     for q in questions:
-        qtext = q.get("question", "")
-        opts = q.get("options", {})
-        ans_key = q.get("answer", "")
-
-        if not opts or not ans_key:
+        names = [n for n in _answer_names(q) if n]
+        if not names:
             continue
-
-        q_type = q.get("type", "single")
-
-        # 处理多选题答案（answer="AB" → 拼接 A/B 选项值）
-        if q_type == "multi" and len(ans_key) > 1:
-            ans_texts = [str(opts.get(k, "")) for k in ans_key if k in opts]
-            ans_text = "; ".join(ans_texts) if ans_texts else ""
-        else:
-            ans_text = str(opts.get(ans_key, ""))
-
-        opt_values = [str(v).strip() for v in opts.values()]
-
-        # 所有选项都是 2-4 字纯中文
-        is_zh = re.compile(r'^[\u4e00-\u9fa5]{2,4}$')
-        if not all(is_zh.match(v) for v in opt_values):
+        # 核心判据：答案必须全部是已知人名
+        if not all(n in _KNOWN_PERSON_NAMES for n in names):
             continue
-
-        # 排除判断题（正确/错误）
-        if any(v in exclude_options for v in opt_values):
-            continue
-
-        # 排除选项以概念后缀结尾的题（如 准备阶段/介绍阶段）
-        if any(v.endswith(concept_suffixes) for v in opt_values):
-            continue
-
-        # 排除"X提出的Y是"型——题干已含人名，答案不是人（是概念/阶段/特质）
-        if any(kw in qtext for kw in ['提出的', '提出了', '提出 ']):
-            if any(name in qtext for name in _known_psych_names_in_question):
-                continue
-
-        # 题干含 WHO 关键词才收录
-        has_who = any(kw in qtext for kw in who_keywords)
-        if not has_who:
-            continue
-
+        ans_text = "; ".join(names)
         results.append({
             "id": q.get("id", ""),
-            "question": qtext,
+            "question": q.get("question", ""),
             "answer": ans_text,
             "category": q.get("category", ""),
             "type": q.get("type", "single"),
         })
-
     return results
 
 
@@ -629,18 +603,52 @@ def _compute_mnemonic_data():
     return data
 
 
+_MNEM_UNCERTAIN_SNAP_KEY = "_mnem_uncertain_snapshot"
+
+
+def _clear_uncertain_toggles():
+    """清掉「移除标记」开关的 session_state，避免快照重建后旧 OFF 状态残留到重新出现的同 id 题。"""
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith("mnemonic_uncertain_toggle_"):
+            del st.session_state[k]
+
+
+def _ensure_uncertain_snapshot(exam_type=None):
+    """不确定题目列表的**会话快照** — 让开关变化不再导致整页重排。
+
+    🩸 为什么必须做快照：`_render_uncertain_tab()` 是 fragment，关掉「移除标记」开关会
+    写库把 self_uncertainty 清零；若片段每次重跑都重新查库，该题立即被 `> 0` 过滤掉，
+    板块按剩余题数重新降序、全局序号重编 —— 用户看到「整页重排」（2026-12-12 反馈）。
+    用户选定口径：关开关**只记录**（清库），题目本次会话留在原位，下次进入才移除。
+
+    · 快照标识 sig = user_id|exam_type：切用户 / 切题库时自动失效重建。
+    · 主动点「刷新列表」时由按钮清掉快照并整页刷新，实现题目与 Tab 计数同步移除。
+    · 片段入口校正身份：片段重跑不执行 app.py，user_id 是进程级全局会被同进程其他
+      session 覆盖 → 不校正就会读到/清掉别人的标记（2026-10-11 实测复现）。
+    """
+    uid = sync_session_identity()
+    _exam = exam_type or st.session_state.get("exam_type", "心理学会咨询师四级")
+    sig = f"{uid}|{_exam}"
+    snap = st.session_state.get(_MNEM_UNCERTAIN_SNAP_KEY)
+    if not isinstance(snap, dict) or snap.get("sig") != sig:
+        snap = {
+            "sig": sig,
+            "items": load_uncertain_questions(exam_type=_exam, user_id=uid),
+        }
+        _clear_uncertain_toggles()
+        st.session_state[_MNEM_UNCERTAIN_SNAP_KEY] = snap
+    return snap
+
+
 @st.fragment()
 def _render_uncertain_tab():
-    """不确定题目列表 — 使用 fragment 隔离，toggle 变化只重跑此片段，不刷新整页。
-    每次渲染直接从数据库加载最新数据，不缓存。
+    """不确定题目列表 — 使用 fragment 隔离，开关变化只重跑此片段，不刷新整页。
 
-    🩸 片段入口必须校正身份：片段重跑**不执行 app.py**，而 user_id 是进程级全局变量，
-    会被同进程其他 session 覆盖 → 不校正就会读到/清掉**别人**的不确定标记
-    （2026-10-11 实测复现；与四个答题页同一缺陷类别）。
+    🩸 列表来自会话快照（见 `_ensure_uncertain_snapshot`），不再每次重跑查库，
+    因此关掉某题开关时其余题目顺序 / 分组 / 序号完全不动。
     """
     _uid = sync_session_identity()
-    _exam_type = st.session_state.get("exam_type", "心理学会咨询师四级")
-    uncertain_questions = load_uncertain_questions(exam_type=_exam_type, user_id=_uid)
+    uncertain_questions = _ensure_uncertain_snapshot()["items"]
 
     if len(uncertain_questions) == 0:
         st.info("暂无标记为不确定的题目。在专项练习或模拟考试中，可通过题目旁的「不确定」开关标记题目。")
@@ -651,7 +659,7 @@ def _render_uncertain_tab():
     # 顶部概览 + 展开按钮 + 刷新按钮
     top_c1, top_c2, top_c3 = st.columns([3, 1, 1])
     with top_c1:
-        st.caption(f"共 **{total}** 道不确定题目 · 按标记次数降序排列")
+        st.caption(f"共 **{total}** 道不确定题目 · 按进入本页时的标记次数降序排列（关闭开关不重排）")
     with top_c2:
         btn_label = "全部展开" if not st.session_state.get("mnemonic_all_expanded", False) else "全部折叠"
         if st.button(btn_label, use_container_width=True, key="expand_uncertain"):
@@ -661,9 +669,11 @@ def _render_uncertain_tab():
             # fragment 内按钮点击本身会触发本片段重跑，无需 st.rerun()（会升级为整页刷新）
     with top_c3:
         if st.button("刷新列表", use_container_width=True, key="mnemonic_refresh_uncertain",
-                     help="关闭不确定开关后手动刷新以移除该题"):
-            # fragment 内按钮点击本身会触发本片段重跑，无需 st.rerun()（会升级为整页刷新）
-            pass
+                     help="重新从数据库加载；本次已关闭开关的题目将被移除"):
+            # 主动刷新要连 Tab 标签计数一起更新 → 清快照后整页刷新。
+            # 与「关开关只清库、不刷快照」刻意区分：前者是用户明确要刷新，后者不能动列表。
+            st.session_state.pop(_MNEM_UNCERTAIN_SNAP_KEY, None)
+            st.rerun()
     st.markdown("---")
 
     # 按知识板块分组展示
@@ -755,7 +765,7 @@ def _render_uncertain_tab():
                         "移除标记",
                         key=toggle_key,
                         value=True,
-                        help="关闭后该题不再作为不确定题目，已记录到数据库",
+                        help="关闭后系统已记录重置，题目本次仍留在本页原位；点「刷新列表」或下次进入时才移除",
                         on_change=_make_uncertain_callback(qid, _uid),
                     )
 
@@ -778,12 +788,9 @@ def show_mnemonic():
 
     show_answer = True
 
-    # ---- 加载不确定题目（从数据库实时加载，用于 Tab 标签计数）----
-    # 显式传 user_id：模块级全局可能被同进程其他 session 覆盖（串号），不走全局。
-    uncertain_questions = load_uncertain_questions(
-        exam_type=st.session_state.get("exam_type", "心理学会咨询师四级"),
-        user_id=st.session_state.get("_user_id"),
-    )
+    # ---- 不确定题目 Tab 计数：与列表共用同一份会话快照 ----
+    # 关掉开关只清库、不重建快照 → 计数与列表一致，都在下次进入 / 主动刷新时才减。
+    uncertain_count = len(_ensure_uncertain_snapshot()["items"])
 
     # ---- 四 Tab ----
     scale_total = len(scale_dimension_items) + len(scale_score_items) + len(entry_count_items)
@@ -791,7 +798,7 @@ def show_mnemonic():
         f"🔢 数字相关（{len(number_items)}）",
         f"📊 量表相关（{scale_total}）",
         f"👤 人名相关（{len(person_items)}）",
-        f"❓ 不确定题目（{len(uncertain_questions)}）",
+        f"❓ 不确定题目（{uncertain_count}）",
     ])
 
     # ========== Tab 1: 数字相关 ==========
