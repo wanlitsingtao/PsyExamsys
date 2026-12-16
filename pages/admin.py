@@ -174,7 +174,7 @@ def _page_overview():
 
 
 # ============================================================
-# 用户管理：表控件多选 + 批量删除
+# 用户管理：列表行内直接删除
 # ============================================================
 
 def _user_deletable(u: dict, current_uid: str) -> bool:
@@ -183,107 +183,14 @@ def _user_deletable(u: dict, current_uid: str) -> bool:
     return bool(uid) and uid != current_uid and u.get("role") != ROLE_ADMIN
 
 
-def _selected_user_indices(state) -> list:
-    """从 st.dataframe(on_select='rerun') 的返回值取选中行号。"""
-    sel = getattr(state, "selection", None)
-    return list(getattr(sel, "rows", None) or [])
-
-
-def _clear_user_selection():
-    """清空表格选中态与固化 uid（必须在表格 widget 实例化**之前**调用）。"""
-    st.session_state["admin_users_sel"] = {
-        "selection": {"rows": [], "columns": [], "cells": []}}
-    st.session_state["admin_selected_user_ids"] = []
-
-
-def _request_clear_user_selection():
-    """删除完成后请求清选中态；widget 已实例化，本帧不能直接改它的 key。"""
-    st.session_state["admin_clear_sel_next"] = True
-
-
-def _apply_pending_selection_clear():
-    """在片段里、表格实例化之前消费清选中请求。"""
-    if st.session_state.pop("admin_clear_sel_next", False):
-        _clear_user_selection()
-
-
-def _on_users_batch_del():
-    """按钮 callback：把上一帧固化的 uid 移到确认状态。
-
-    on_click 先于脚本重跑执行；保留 callback 是为了让「点按钮 → 重跑」之间的
-    状态交接显式化，避免依赖重跑后表格 widget 的选中态是否还在。
-    """
-    st.session_state["admin_pending_users"] = list(
-        st.session_state.get("admin_selected_user_ids") or [])
-
-
-@st.fragment
-def _users_table_fragment(users, current_uid):
-    """用户表格 + 批量删除确认条。
-
-    🩸 必须放在 fragment 里：`st.dataframe(on_select="rerun")` 选中一行就会整页重跑，
-    原来每次选行都把统计卡、列表、计数查询全部重建一遍（云端尤其慢）。放进片段后
-    选行只重跑这一块，页面其它部分不动；删除成功后 `_users_batch_confirm` 调
-    `st.rerun()` 走整页刷新，保证统计卡与列表同步。
-    """
-    _apply_pending_selection_clear()
-    # 一次 GROUP BY 拿全部 owner 的题目数（云端原先是「每个用户一次往返」，
-    # 27 个用户 = 27 次 × 约 120ms ≈ 3 秒；选行重跑时还要再来一遍）。
-    owner_counts = count_questions_by("owner_id")
-    rows = []
-    for u in users:
-        uid = u.get("user_id") or ""
-        if uid and uid == current_uid:
-            status = "当前账号（不可删）"
-        elif u.get("role") == ROLE_ADMIN:
-            status = "管理员（不可删）"
-        else:
-            status = "可删除"
-        rows.append({
-            "用户": u.get("username") or "访客",
-            "用户ID": uid,
-            "角色": "管理员" if u.get("role") == ROLE_ADMIN else "普通用户",
-            "设备数": u.get("device_count", 0),
-            "题目数": owner_counts.get(uid, 0),
-            "最近登录": (u.get("last_login") or "—")[:16],
-            "状态": status,
-        })
-
-    state = st.dataframe(
-        rows, on_select="rerun", selection_mode="multi-row",
-        key="admin_users_sel", use_container_width=True, hide_index=True,
-        column_config={"用户ID": st.column_config.TextColumn("用户ID", width="medium")},
-    )
-    picked = [users[i] for i in _selected_user_indices(state) if 0 <= i < len(users)]
-    deletable = [u for u in picked if _user_deletable(u, current_uid)]
-    blocked = len(picked) - len(deletable)
-    # 先固化到 session_state，供 on_click callback 在重跑前读取（见 _on_users_batch_del）
-    st.session_state["admin_selected_user_ids"] = [u["user_id"] for u in deletable]
-    if blocked:
-        st.warning(f"选中 {blocked} 个受保护账号（当前账号 / 管理员），将自动跳过。")
-
-    btn_col, _ = st.columns([1.4, 3])
-    btn_col.button(
-        f"🗑 删除选中（{len(deletable)}）", type="primary",
-        disabled=not deletable, key="admin_users_batch_del",
-        on_click=_on_users_batch_del)
-
-    if st.session_state.get("admin_pending_users"):
-        _users_batch_confirm(st.session_state["admin_pending_users"], users)
-
-
 def _page_users():
     st.markdown("## 👥 用户管理")
-    st.caption("勾选表格中的一行或多行可批量删除；删除会级联清除这些用户的题库、题目、"
-               "答题与考试数据，执行前自动逐个留档。")
+    st.caption("用户列表每行末尾「🗑」可直接删除。删除会级联清除该用户的题库、题目、"
+               "答题与考试数据；点删除后在本行二次确认，确认前自动 JSON 留档。")
 
     users = list_users()
     kw = st.text_input("搜索用户名 / 用户ID", key="admin_user_kw",
                        placeholder="输入关键字过滤列表").strip()
-    # 搜索条件变了，旧行号不再对应同一批用户 → 必须清掉选中态，避免误删
-    if st.session_state.get("admin_user_kw_prev", "") != kw:
-        _clear_user_selection()
-        st.session_state["admin_user_kw_prev"] = kw
     if kw:
         users = [u for u in users
                  if kw in (u.get("username") or "") or kw in (u.get("user_id") or "")]
@@ -301,38 +208,60 @@ def _page_users():
         st.info("没有匹配的用户。")
         return
 
-    _users_table_fragment(users, st.session_state.get("_user_id") or "")
+    # 一次 GROUP BY 拿全部 owner 的题目数，避免逐用户往返（云端每次约 120ms）
+    owner_counts = count_questions_by("owner_id")
+    current_uid = st.session_state.get("_user_id") or ""
+
+    widths = [1.7, 2.2, 0.9, 0.7, 0.7, 1.2, 0.9]
+    heads = st.columns(widths)
+    for col, text in zip(heads, ["用户", "用户ID", "角色", "设备", "题目", "最近登录", "操作"]):
+        col.markdown(f"**{text}**")
+    st.markdown('<div style="height:2px;background:rgba(128,128,148,.25);"></div>',
+                unsafe_allow_html=True)
+
+    for u in users:
+        uid = u.get("user_id") or ""
+        deletable = _user_deletable(u, current_uid)
+        cols = st.columns(widths)
+        cols[0].markdown(f"**{u.get('username') or '访客'}**")
+        cols[1].caption(uid)
+        cols[2].caption("管理员" if u.get("role") == ROLE_ADMIN else "普通用户")
+        cols[3].write(u.get("device_count", 0))
+        cols[4].write(owner_counts.get(uid, 0))
+        cols[5].caption((u.get("last_login") or "—")[:16])
+
+        if deletable:
+            if cols[6].button("🗑", key=f"admin_user_del_{uid}",
+                              help=f"删除 {u.get('username') or uid}"):
+                st.session_state["admin_confirm_user"] = uid
+                st.rerun()
+        else:
+            cols[6].caption("当前账号" if uid == current_uid else "管理员")
+
+        if st.session_state.get("admin_confirm_user") == uid:
+            _user_inline_confirm(u)
 
 
-def _users_batch_confirm(uids: list, users: list):
-    """表格下方的批量确认条：逐用户显示影响面 → 确认/取消。"""
-    by_uid = {u.get("user_id") or "": u for u in users}
+def _user_inline_confirm(u: dict):
+    """本行就地展开删除确认：显示影响面 → 留档 → 删除 / 取消。"""
+    uid = u.get("user_id") or ""
+    payload = export_user_data(uid)
+    n = sum(len(v) for v in payload.values())
+    detail = "、".join(f"{k} {len(v)}" for k, v in payload.items() if v)
     with st.container(border=True):
-        st.markdown(f"###### ⚠️ 确认删除 {len(uids)} 个用户")
-        total = 0
-        for uid in uids:
-            payload = export_user_data(uid)
-            n = sum(len(v) for v in payload.values())
-            total += n
-            u = by_uid.get(uid, {})
-            st.caption(f"- **{u.get('username') or '访客'}**（`{uid}`）：{n} 条记录")
-        st.caption(f"合计约 **{total}** 条记录。")
-        st.warning("不可撤销；点确认时会逐个导出 JSON 备份到 data/backup/ 再写库。")
+        st.markdown(f"###### ⚠️ 确认删除用户 **{u.get('username') or '访客'}**（`{uid}`）")
+        st.caption(f"将清除约 **{n}** 条记录（{detail or '无'}）。")
+        st.warning("不可撤销；点确认时会先导出 JSON 备份到 data/backup/ 再写库。")
         c1, c2, _ = st.columns([1.2, 1, 3])
-        if c1.button("✅ 确认批量删除", type="primary", key="admin_users_batch_go"):
-            deleted = 0
-            for uid in uids:
-                payload = export_user_data(uid)
-                _backup("user", uid, payload)
-                deleted += sum(delete_user_data(uid).values())
-            st.session_state.pop("admin_pending_users", None)
-            _request_clear_user_selection()
-            st.toast(f"已删除 {len(uids)} 个用户，共 {deleted} 条记录", icon="✅")
+        if c1.button("✅ 确认删除", type="primary", key=f"admin_user_del_go_{uid}"):
+            _backup("user", uid, export_user_data(uid))
+            deleted = sum(delete_user_data(uid).values())
+            st.session_state.pop("admin_confirm_user", None)
+            st.toast(f"已删除用户，共 {deleted} 条记录", icon="✅")
             st.rerun()
-        if c2.button("❌ 取消", key="admin_users_batch_cancel"):
-            st.session_state.pop("admin_pending_users", None)
+        if c2.button("❌ 取消", key=f"admin_user_del_cancel_{uid}"):
+            st.session_state.pop("admin_confirm_user", None)
             st.rerun()
-
 
 # ============================================================
 # 题库管理：列表行内管理 / 删除

@@ -23,9 +23,14 @@ import json
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from datetime import datetime, timedelta
+
+# 服务端登录保持（对齐 bid-buddy-dev）：7 天滑动窗口
+LOGIN_SESSION_DAYS = 7
+LOGIN_SESSION_SECONDS = LOGIN_SESSION_DAYS * 24 * 3600
 
 # 常量（本地定义，避免循环导入）
 # 数据目录可用环境变量 EXMSYS_DATA_DIR 覆盖 —— 两个用途：
@@ -667,6 +672,27 @@ class DataAccess:
     def list_devices(self, user_id) -> list:
         raise NotImplementedError
 
+    # ---- 登录保持（服务端 7 天滑动会话）----
+    def get_login_session(self, device_fp: str) -> dict:
+        raise NotImplementedError
+
+    def save_login_session(self, device_fp: str, user_id: str,
+                           username: str, expires_ts: int) -> None:
+        raise NotImplementedError
+
+    def clear_login_session(self, device_fp: str) -> None:
+        raise NotImplementedError
+
+    # ---- 技术支持留言（v2.9.37：全局共享，不按 user_id 隔离）----
+    def list_support_messages(self, limit: int = 100) -> list:
+        raise NotImplementedError
+
+    def add_support_message(self, user_id, username, content) -> dict:
+        raise NotImplementedError
+
+    def like_support_message(self, message_id) -> None:
+        raise NotImplementedError
+
 
 # ========================================
 # SQLite 实现
@@ -995,6 +1021,33 @@ class SQLiteDataAccess(DataAccess):
                 )
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(user_id)")
+
+            # ---- 服务端登录保持（7 天滑动会话）----
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS user_login_sessions (
+                    device_fp   TEXT PRIMARY KEY,
+                    user_id     TEXT NOT NULL,
+                    username    TEXT,
+                    expires_ts  INTEGER NOT NULL,
+                    updated_ts  INTEGER NOT NULL
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_user_login_sessions_user ON user_login_sessions(user_id)")
+
+            # ---- 技术支持留言（v2.9.37，全局共享：所有用户看到同一批留言）----
+            # 不按 user_id 隔离——技术支持留言本来就是公开互相可见的（同 bid-buddy-dev
+            # 的 comments_data.json）。user_id/username 仅用于展示署名，不做过滤。
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS support_messages (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT,
+                    username TEXT,
+                    content TEXT NOT NULL,
+                    likes INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_support_messages_created ON support_messages(created_at)")
 
             conn.commit()
         except Exception:
@@ -1845,6 +1898,9 @@ class SQLiteDataAccess(DataAccess):
             for table in by_user:
                 cur.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
                 counts[table] = cur.rowcount
+            # 登录会话按设备键存储，但必须随用户删除一起清理
+            cur.execute("DELETE FROM user_login_sessions WHERE user_id = ?", (user_id,))
+            counts["user_login_sessions"] = cur.rowcount
             cur.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
             counts["users"] = cur.rowcount
             self._increment_questions_version_in_conn(conn)
@@ -3390,6 +3446,138 @@ class SQLiteDataAccess(DataAccess):
             cur = conn.cursor()
             cur.execute("SELECT * FROM user_devices WHERE user_id = ? ORDER BY first_seen", (user_id,))
             return [dict(row) for row in cur.fetchall()]
+        finally:
+            conn.close()
+
+    # ---- 登录保持（服务端 7 天滑动会话）----
+
+    def get_login_session(self, device_fp: str) -> dict:
+        """读取未过期登录态，并滑动续期；过期/不存在统一返回 {}。"""
+        if not device_fp:
+            return {}
+        now = int(time.time())
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT user_id, username, expires_ts FROM user_login_sessions WHERE device_fp = ?",
+                (device_fp,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {}
+            if int(row["expires_ts"] or 0) <= now:
+                cur.execute("DELETE FROM user_login_sessions WHERE device_fp = ?", (device_fp,))
+                conn.commit()
+                return {}
+            new_expires = now + LOGIN_SESSION_SECONDS
+            cur.execute(
+                "UPDATE user_login_sessions SET expires_ts = ?, updated_ts = ? WHERE device_fp = ?",
+                (new_expires, now, device_fp),
+            )
+            conn.commit()
+            return {
+                "user_id": row["user_id"],
+                "username": row["username"] or "",
+                "expires_ts": new_expires,
+            }
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def save_login_session(self, device_fp: str, user_id: str,
+                           username: str, expires_ts: int) -> None:
+        if not device_fp or not user_id:
+            return
+        now = int(time.time())
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                INSERT OR REPLACE INTO user_login_sessions
+                    (device_fp, user_id, username, expires_ts, updated_ts)
+                VALUES (?, ?, ?, ?, ?)
+            """, (device_fp, user_id, username or "", int(expires_ts), now))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def clear_login_session(self, device_fp: str) -> None:
+        if not device_fp:
+            return
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM user_login_sessions WHERE device_fp = ?", (device_fp,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ---- 技术支持留言（v2.9.37，全局共享）----
+    def list_support_messages(self, limit: int = 100) -> list:
+        """按时间倒序返回留言；全局共享，不按 user_id 过滤。"""
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT id, user_id, username, content, likes, created_at
+                FROM support_messages ORDER BY created_at DESC LIMIT ?
+            """, (int(limit),))
+            return [
+                {"id": r[0], "user_id": r[1], "username": r[2], "content": r[3],
+                 "likes": r[4], "created_at": r[5]}
+                for r in cur.fetchall()
+            ]
+        finally:
+            conn.close()
+
+    def add_support_message(self, user_id, username, content) -> dict:
+        """新增一条留言，返回带 id/created_at 的完整记录。"""
+        content = (content or "").strip()
+        if not content:
+            raise ValueError("留言内容不能为空")
+        now = datetime.now().isoformat()
+        # id 用「时间 microsecond + 内容 hash」拼，避免引入 uuid/os.urandom 依赖，
+        # 且天然带时间戳、全局唯一（同一 microsecond 同内容的概率可忽略）。
+        mid = "msg_" + hashlib.md5(
+            f"{now}|{user_id or ''}|{content}".encode("utf-8")
+        ).hexdigest()[:16]
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                INSERT INTO support_messages (id, user_id, username, content, likes, created_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+            """, (mid, user_id or "", username or "", content, now))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return {"id": mid, "user_id": user_id or "", "username": username or "",
+                "content": content, "likes": 0, "created_at": now}
+
+    def like_support_message(self, message_id) -> None:
+        """点赞 +1（按需求：不防重复，与 bid-buddy-dev 口径一致）。"""
+        if not message_id:
+            return
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute("UPDATE support_messages SET likes = likes + 1 WHERE id = ?", (message_id,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 

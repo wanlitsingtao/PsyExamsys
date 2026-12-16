@@ -1914,3 +1914,24 @@ def clear_exam_records(exam_type: str) -> dict:
         dict: 各表删除的行数
     """
     return _get_dao().clear_exam_records(exam_type)
+
+
+# ---- 技术支持留言（v2.9.37，全局共享）----
+def list_support_messages(limit: int = 100) -> list:
+    """按时间倒序返回技术支持留言（所有用户共享同一批）。"""
+    return _get_dao().list_support_messages(limit)
+
+
+def add_support_message(content: str, user_id=None, username=None) -> dict:
+    """新增一条技术支持留言。
+
+    🩸 身份显式传参，不依赖 DAO 单例内部的 current_user：
+    写库必须落到确定的 user_id（对齐答题页提交的口径），避免单例上下文
+    在 fragment/多用户场景串台。user_id/username 仅用于署名展示。
+    """
+    return _get_dao().add_support_message(user_id, username, content)
+
+
+def like_support_message(message_id) -> None:
+    """留言点赞 +1（不防重复，与 bid-buddy-dev 口径一致）。"""
+    return _get_dao().like_support_message(message_id)

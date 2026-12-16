@@ -143,6 +143,7 @@ _CONFLICT_TARGETS = {
     "study_records":      ["session_id"],
     "user_config":        ["user_id", "key"],
     "user_devices":       ["device_fp"],
+    "user_login_sessions": ["device_fp"],
     "users":              ["user_id"],
     "wrong_questions":    ["question_id", "user_id"],
 }
@@ -778,11 +779,12 @@ class PgConnection:
 
 # 结构自检用：必须存在的表
 REQUIRED_TABLES = [
-    "users", "user_devices", "app_config", "user_config",
+    "users", "user_devices", "user_login_sessions", "app_config", "user_config",
     "questions", "case_studies", "exam_banks", "exam_categories",
     "question_stats", "wrong_questions",
     "answer_records", "exam_records", "mock_exam_records",
     "study_records", "drafts",
+    "support_messages",  # v2.9.37 技术支持留言（建表在 01_schema.sql）
 ]
 
 

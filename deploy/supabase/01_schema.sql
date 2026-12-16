@@ -85,9 +85,9 @@ create table if not exists users (
     created_at     text,
     last_login     text
 );
-comment on table  users            is '用户账号。user_id = md5("exmsys_device_" + 设备指纹)[:12]（兼容性契约，不得更改）';
+comment on table  users            is '用户账号。老用户 user_id = md5("exmsys_device_" + 设备指纹)[:12]（兼容契约）；新用户改为随机 12 位，不再可由设备指纹推算';
 comment on column users.role       is '角色：admin / user';
-comment on column users.username   is '登录名；未设账号的用户为 NULL（PostgreSQL 与 SQLite 一样允许多行 NULL）';
+comment on column users.username   is '登录名，trim+lower 规范化且大小写不敏感唯一；未设账号的用户为 NULL（PostgreSQL 与 SQLite 一样允许多行 NULL）';
 
 create table if not exists user_devices (
     device_fp  text primary key,
@@ -96,6 +96,17 @@ create table if not exists user_devices (
     last_seen  text
 );
 comment on table user_devices is '设备指纹 -> 用户 的绑定关系（免登录自动识别设备）';
+
+-- 服务端登录保持：刷新 / 新标签后恢复「这台设备当前登录的是谁」
+-- 7 天滑动窗口，退出登录 / 解绑时显式删除。
+create table if not exists user_login_sessions (
+    device_fp   text primary key,
+    user_id     text not null,
+    username    text,
+    expires_ts  bigint not null,
+    updated_ts  bigint not null
+);
+comment on table user_login_sessions is '设备 -> 当前登录账号（7 天滑动会话，退出/解绑即清除）';
 
 
 -- ============================================================================
@@ -289,6 +300,18 @@ create table if not exists drafts (
 comment on table  drafts     is '答题草稿（断点续答）。id = "{user_id}|{prefix}|{draft_id}"';
 comment on column drafts.data is '整份草稿的 JSON 文本';
 
+-- 技术支持留言（v2.9.37）：全局共享，不按 user_id 隔离（署名仅展示）。
+-- 与 SQLite 版 data_access.py::_init_db 同名同列，两端保持一致。
+create table if not exists support_messages (
+    id         text primary key,
+    user_id    text,
+    username   text,
+    content    text not null,
+    likes      integer not null default 0,
+    created_at text
+);
+comment on table support_messages is '技术支持留言（全局共享，扫码/留言/点赞）';
+
 
 -- ============================================================================
 --  5. 索引（与 SQLite 版同名同列，便于对照排查）
@@ -336,6 +359,8 @@ create index if not exists idx_drafts_user   on drafts(user_id);
 create index if not exists idx_drafts_prefix on drafts(prefix);
 
 create index if not exists idx_user_devices_user on user_devices(user_id);
+create index if not exists idx_user_login_sessions_user on user_login_sessions(user_id);
+create index if not exists idx_support_messages_created on support_messages(created_at);
 
 
 -- ============================================================================
@@ -375,10 +400,10 @@ declare
     sch          text := current_schema();
     needs_revoke boolean;
     tbls text[] := array[
-        'users', 'user_devices', 'app_config', 'user_config',
+        'users', 'user_devices', 'user_login_sessions', 'app_config', 'user_config',
         'questions', 'case_studies', 'exam_banks', 'exam_categories',
         'question_stats', 'wrong_questions', 'answer_records', 'exam_records',
-        'mock_exam_records', 'study_records', 'drafts'
+        'mock_exam_records', 'study_records', 'drafts', 'support_messages'
     ];
 begin
     -- 只有 Supabase 才有 anon / authenticated（PostgREST 的两个匿名角色）
@@ -428,7 +453,7 @@ select setval(pg_get_serial_sequence('mock_exam_records', 'id'),
 
 
 -- ============================================================================
---  建库完成自检：应返回 15 行，每行 has_rls = t
+--  建库完成自检：应返回 17 行，每行 has_rls = t
 --  schema_name 列应等于第 0 节设置的目标 schema（psych_exm）——
 --  如果它显示 public，说明本脚本被逐条执行了，请重新整段执行。
 -- ============================================================================
@@ -442,11 +467,11 @@ select current_schema()                                       as schema_name,
   join pg_namespace n on n.oid = c.relnamespace
  where n.nspname = current_schema()
    and c.relkind = 'r'
-   and c.relname in ('users','user_devices','app_config','user_config',
+   and c.relname in ('users','user_devices','user_login_sessions','app_config','user_config',
                      'questions','case_studies','exam_banks','exam_categories',
                      'question_stats','wrong_questions',
                      'answer_records','exam_records','mock_exam_records',
-                     'study_records','drafts')
+                     'study_records','drafts','support_messages')
  order by c.relname;
 
 

@@ -769,6 +769,76 @@ def _sync_identity_cookie():
         pass
 
 
+def _restore_login_session_to_state():
+    """每个新会话只查一次服务端登录态，并按结果切换当前身份。
+
+    对齐 bid-buddy-dev：Streamlit 的 session_state 只活在当前 WebSocket，
+    刷新/新标签会清空；服务端 user_login_sessions 负责记住「这台设备当前登录的是谁」。
+    """
+    if st.session_state.get("_login_session_checked", False):
+        return None
+    st.session_state._login_session_checked = True
+
+    fp = st.session_state.get("_device_fp", "")
+    mgr = AccountManager()
+    sess = mgr.get_login_session(fp) if fp else {}
+    uid = sess.get("user_id") if sess else ""
+    if not uid:
+        # 会话过期 / 已退出但设备仍指向账号 → 退回游客，避免绕过 7 天有效期。
+        current_uid = st.session_state.get("_user_id") or device_bound_user_id(fp) or ""
+        current_account = mgr.get_account_for_user_id(current_uid)
+        if current_account and current_account.get("username"):
+            _ok_out, _msg_out, guest_uid = mgr.logout_account(fp)
+            if _ok_out and guest_uid:
+                st.session_state._user_id = guest_uid
+                st.session_state._role = "user"
+                st.session_state.pop("_current_username", None)
+                st.session_state.pop("_current_user_bound_fp", None)
+        return None
+
+    account = mgr.get_account_for_user_id(uid)
+    if not account or not account.get("username"):
+        # 账号已被解绑/删除，残留登录态立即失效
+        mgr.clear_login_session(fp)
+        return None
+
+    bound_uid = device_bound_user_id(fp)
+    if bound_uid and bound_uid != uid:
+        bound_account = mgr.get_account_for_user_id(bound_uid)
+        if bound_account and bound_account.get("username"):
+            # 设备已被重新绑定到别的账号，旧登录态不允许抢回身份
+            mgr.clear_login_session(fp)
+            return None
+        # 设备当前只是刚建出的游客身份 → 由服务端登录态接管
+        mgr._dao.bind_device(fp, uid)
+    elif not bound_uid:
+        bind_device_if_absent(fp, uid)
+
+    st.session_state._user_id = uid
+    st.session_state._role = ROLE_ADMIN if is_admin(uid) else "user"
+    st.session_state._current_username = account["username"]
+    st.session_state._current_user_bound_fp = account.get("bound_device") or fp
+    return sess
+
+
+def _identity_token_allowed(token_uid: str, fingerprint: str) -> bool:
+    """签名令牌指向账号时，仍必须有有效服务端登录态。
+
+    防止退出登录 / 7 天会话过期后，残留的长期身份 Cookie 把账号重新登回去。
+    游客身份仍只用签名令牌，不走账号会话表。
+    """
+    if not token_uid:
+        return False
+    try:
+        acct = AccountManager().get_account_for_user_id(token_uid)
+        if not acct or not acct.get("username"):
+            return True
+        sess = AccountManager().get_login_session(fingerprint) if fingerprint else {}
+        return bool(sess and sess.get("user_id") == token_uid)
+    except Exception:
+        return False
+
+
 def _resolve_current_user():
     """解析设备指纹并绑定/创建当前用户。全系统共用一个库，隔离靠 user_id。
 
@@ -842,7 +912,8 @@ def _resolve_current_user():
         _bound_uid = device_bound_user_id(fingerprint)
         # 注意用 `not _bound_uid`：device_bound_user_id 已把「未登记」归一为 None，
         # 但不能写成 `is None` —— DAO 层未命中返回空串，历史上因此漏判过。
-        if _token_uid and (not _bound_uid or _bound_uid == _token_uid):
+        if (_token_uid and (not _bound_uid or _bound_uid == _token_uid)
+                and _identity_token_allowed(_token_uid, fingerprint)):
             st.session_state._user_id = _token_uid
             st.session_state._role = ROLE_ADMIN if is_admin(_token_uid) else "user"
             # 设备指纹未登记（全新设备 / 浏览器升级导致指纹漂移）→ 顺手登记到该身份，
@@ -867,6 +938,10 @@ def _resolve_current_user():
             user = get_or_create_user(fingerprint, raw_ua)
             st.session_state._user_id = user["user_id"]
             st.session_state._role = user.get("role") or "user"
+
+        # ---- ②b 服务端登录保持：刷新/新标签后恢复到该设备当前登录的账号 ----
+        # 必须在 bid 指纹登记前恢复，确保新 bid 也绑定到真正的登录账号。
+        _restore_login_session_to_state()
 
         # ---- ③ 本次刚拿到新 bid → 立刻把 v2 指纹登记到当前身份 ----
         # 为什么必须「现绑」而不是等下次：
@@ -1116,8 +1191,8 @@ def _switch_user(new_user_id):
                 "_db_questions_version", "_data_version", "_mnemonic_data",
                 "_cache_wrong_stats"]:
         st.session_state.pop(key, None)
-    # 关闭账号面板的展开态
-    for k in ("sx_show_bind", "sx_show_login", "sx_show_unbind_confirm"):
+    # 关闭账号面板的弹窗态
+    for k in ("sx_show_bind", "sx_show_login", "sx_show_pwd", "sx_show_unbind_confirm"):
         st.session_state.pop(k, None)
     # 清掉旧登录身份缓存（下一个渲染帧会按新 user_id 重新反查）
     st.session_state.pop("_current_username", None)
@@ -1219,6 +1294,7 @@ menu_items = {
     "错题本": "📕",
     "助记助学": "🧠",
     "配置管理": "⚙️",
+    "技术支持": "💬",
 }
 
 # 检测错题本是否有角标（缓存，仅在数据版本变化时重新加载）
@@ -1256,15 +1332,16 @@ def _nav_label(key: str) -> str:
         return f"{icon} {key}{wrong_badge}"
     return f"{icon} {key}"
 
-# 游客：巩固练习/错题本/助记助学/配置管理隐藏不可用；
+# 游客：巩固练习/错题本/助记助学/配置管理/技术支持 隐藏不可用；
 # 首页、专项训练、模拟考试仍可用，且题目可见性已由 set_public_only 收窄为公共题库。
-GUEST_DISABLED_NAV = {"巩固练习", "错题本", "助记助学", "配置管理"}
+GUEST_DISABLED_NAV = {"巩固练习", "错题本", "助记助学", "配置管理", "技术支持"}
 
-# 游客受限菜单：全部 8 项照常渲染，只是后 4 项「灰显不可点」（CSS + 逻辑双保险）。
+# 游客受限菜单：全部 9 项照常渲染，只是后 5 项「灰显不可点」（CSS + 逻辑双保险）。
 # 🩸 2026-12-14 恢复灰显：12-10 曾因 radio 不支持逐项 disabled 改成「隐藏受限项 +
 # 一段文字说明」，用户反馈与「置灰」约定不符（截图中只看到 4 项）。radio 前端每个选项
-# 都是同一个父容器下的 [data-baseweb="radio"] LABEL，后 4 项固定为受限模块，
-# 用 nth-of-type(n+5) + 侧栏/radio 作用域即可精准灰显，不动其余 radio（答题卡等）。
+# 都是同一个父容器下的 [data-baseweb="radio"] LABEL，后 5 项固定为受限模块
+# （巩固练习/错题本/助记助学/配置管理/技术支持），用 nth-of-type(n+5) + 侧栏/radio
+# 作用域即可精准灰显，不动其余 radio（答题卡等）。
 # 逻辑层仍拦截越权选中（CSS pointer-events 只挡鼠标，挡不住 session_state 残留/键盘）。
 def _nav_allowed(key: str) -> bool:
     return key in nav_keys and (IS_BOUND_USER or key not in GUEST_DISABLED_NAV)
@@ -1291,8 +1368,8 @@ st.sidebar.radio(
 
 if not IS_BOUND_USER:
     # CSS 灰显受限菜单项（radio 无原生逐项 disabled）：
-    # 浏览器实测 Streamlit 1.57 侧栏 radio 的 8 个选项都是同一父容器下的
-    # [data-baseweb="radio"] LABEL，后 4 项依次为 巩固练习/错题本/助记助学/配置管理，
+    # 浏览器实测 Streamlit 1.57 侧栏 radio 的 9 个选项都是同一父容器下的
+    # [data-baseweb="radio"] LABEL，后 5 项依次为 巩固练习/错题本/助记助学/配置管理/技术支持，
     # 故 :nth-of-type(n+5) 精准命中。限定 stSidebar + stRadio 作用域，避免误伤
     # 答题卡等其它 radio。pointer-events:none 挡鼠标；逻辑层 _nav_allowed 挡越权选中。
     st.sidebar.markdown("""
@@ -1307,9 +1384,204 @@ if not IS_BOUND_USER:
 }
 </style>
 """, unsafe_allow_html=True)
-    st.sidebar.caption("🔒 绑定账号后可解锁巩固练习、错题本、助记助学与配置管理。")
+    st.sidebar.caption("🔒 绑定账号后可解锁巩固练习、错题本、助记助学、配置管理与技术支持。")
 
 st.sidebar.markdown("---")
+
+# ============ 账号操作弹窗（参照 bid-buddy-dev 的模态 dialog 方案）============
+# 侧栏只放按钮，点击后弹窗填写；弹窗带「确定 / 取消」，关闭(on_dismiss)时清理输入。
+# dialog 从 within-sidebar 调用是 Streamlit 官方支持的用法（见 bid-buddy-dev/components/sidebar.py）。
+# 公众号二维码图片：绑定弹窗右栏用（关注引导，不参与绑定流程）。
+# 用 __file__ 定位而非 cwd —— 云端启动目录不一定是项目根（对齐 bid-buddy-dev 教训）。
+_GZH_IMAGE_PATH = Path(__file__).resolve().parent / "resource" / "gzh.png"
+
+st.markdown(
+    """
+<style>
+  /* 🩸 Streamlit 1.57 弹窗三层 DOM（v2.9.35 修正"弹窗背后阴影块"）：
+       stDialog(Root, 全屏 fixed)
+         └ > div:first-child = DialogContainer —— 整页半透明灰遮罩(内置 align-items:start)
+             └ div[role=dialog] —— 白色卡片
+       ⚠️ v2.9.34 误把遮罩层当卡片限宽(width:min+margin:auto)，整页灰底缩成卡片背后一个
+          偏移灰块（看起来像"阴影"，且卡片 640px 比遮罩 560px 还宽）。
+       正确做法：遮罩层保持 width:100% 铺满全屏，居中秋用 align-items:center（覆盖 start）；
+                 限宽作用在真正的卡片 div[role=dialog] 上。 */
+  div[data-testid="stDialog"] > div:first-child {
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    align-items: center !important;
+    justify-content: center !important;
+    /* v2.9.36：遮罩调浅。1.57 内置 rgba(0,0,0,0.5) 偏深，
+       按用户确认改 0.25 轻灰（参考工程版本默认更浅），页面内容仍清晰可见。 */
+    background-color: rgba(0, 0, 0, 0.25) !important;
+  }
+  /* 限宽作用于白色卡片本身（不是遮罩层）。 */
+  div[data-testid="stDialog"] div[role="dialog"] {
+    width: min(560px, 92vw) !important;
+  }
+  /* dialog 内的 section 默认不是 100%，居中后会被内容撑窄、表单错位。 */
+  div[data-testid="stDialog"] section {
+    width: 100% !important;
+  }
+  div[data-testid="stDialog"] h2 {
+    border-bottom: 1px solid rgba(0, 0, 0, 0.12);
+    padding-bottom: 0.5rem;
+  }
+  /* 绑定弹窗两栏：左表单 / 右公众号二维码，右栏上下居中、图片与文案整体水平居中。
+     用 st.container(key='sx_bind_two_col'/'sx_bind_gzh') 生成 .st-key-* 限定作用域，
+     避免影响登录弹窗。 */
+  .st-key-sx_bind_two_col > div > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:last-child > [data-testid="stVerticalBlock"] {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+  .st-key-sx_bind_gzh {
+    align-items: center !important;
+  }
+  .st-key-sx_bind_gzh [data-testid="stMarkdownContainer"] {
+    margin-bottom: 0 !important;
+  }
+  .st-key-sx_bind_gzh .sx-gzh-caption {
+    margin-top: 0;
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.6;
+    color: #808495;
+  }
+  /* 绑定弹窗需要两栏，单独放宽卡片到 640px（登录/改密码弹窗仍用 560px）。 */
+  div[data-testid="stDialog"]:has(.st-key-sx_bind_two_col) div[role="dialog"] {
+    width: min(640px, 94vw) !important;
+  }
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
+
+def _clear_bind_dialog():
+    st.session_state.sx_show_bind = False
+    for _k in ("sx_bind_user", "sx_bind_pwd", "sx_bind_pwd2"):
+        st.session_state.pop(_k, None)
+
+
+@st.dialog("🔗 绑定账号", width="large", on_dismiss=_clear_bind_dialog)
+def _bind_account_dialog(device_fp: str):
+    # 两栏布局：左表单、右公众号二维码（纯展示关注入口，不参与绑定提交）。
+    # width="large" 配合 CSS 的 :has(.st-key-sx_bind_two_col) 放宽到 640px，避免表单被挤窄。
+    with st.container(key="sx_bind_two_col"):
+        _col_form, _col_qr = st.columns([1.5, 1], gap="large")
+        with _col_form:
+            st.markdown("将当前设备与一个易记的用户名绑定，方便跨设备登录。")
+            with st.form("sx_bind_form", clear_on_submit=False):
+                _u = st.text_input("用户名", key="sx_bind_user",
+                                   placeholder="字母、数字或中文，不区分大小写")
+                _p = st.text_input("密码", type="password", key="sx_bind_pwd")
+                _p2 = st.text_input("确认密码", type="password", key="sx_bind_pwd2")
+                _c_ok, _c_cancel = st.columns(2)
+                with _c_ok:
+                    _sub = st.form_submit_button("✅ 确定绑定", type="primary", use_container_width=True)
+                with _c_cancel:
+                    _cancel = st.form_submit_button("取消", use_container_width=True)
+        with _col_qr:
+            with st.container(key="sx_bind_gzh"):
+                if _GZH_IMAGE_PATH.exists():
+                    st.image(str(_GZH_IMAGE_PATH), width=150)
+                else:
+                    # 图片缺失不能让绑定流程不可用：降级为文字提示并继续。
+                    st.caption("二维码加载失败")
+                st.markdown(
+                    '<div class="sx-gzh-caption">关注公众号，获取备考资讯<br>与工具更新提醒</div>',
+                    unsafe_allow_html=True,
+                )
+    if _cancel:
+        _clear_bind_dialog()
+        st.rerun()
+    if _sub:
+        if not _u or not _p:
+            st.error("用户名和密码不能为空")
+        elif _p != _p2:
+            st.error("两次输入的密码不一致")
+        else:
+            _ok, _msg = _acct_mgr.bind_account(device_fp, _u, _p)
+            if _ok:
+                # 绑定成功即视为已登录，写入规范化后的账号名
+                st.session_state._current_username = _u.strip().lower()
+                st.session_state._current_user_bound_fp = device_fp
+                _clear_bind_dialog()
+                st.success(_msg + " 已自动登录。")
+                st.rerun()
+            else:
+                st.error(_msg)
+
+
+def _clear_login_dialog():
+    st.session_state.sx_show_login = False
+    for _k in ("sx_login_user", "sx_login_pwd"):
+        st.session_state.pop(_k, None)
+
+
+@st.dialog("🔑 账号登录", on_dismiss=_clear_login_dialog)
+def _login_account_dialog(device_fp: str):
+    st.markdown("使用已绑定的用户名和密码登录。")
+    with st.form("sx_login_form", clear_on_submit=False):
+        _u = st.text_input("用户名", key="sx_login_user",
+                           placeholder="输入已绑定的用户名")
+        _p = st.text_input("密码", type="password", key="sx_login_pwd")
+        _c_ok, _c_cancel = st.columns(2)
+        with _c_ok:
+            _sub = st.form_submit_button("✅ 登录", type="primary", use_container_width=True)
+        with _c_cancel:
+            _cancel = st.form_submit_button("取消", use_container_width=True)
+    if _cancel:
+        _clear_login_dialog()
+        st.rerun()
+    if _sub:
+        if not _u or not _p:
+            st.error("用户名和密码不能为空")
+        else:
+            # login_account 自动登记当前设备指纹到该账号
+            _ok, _msg, _uid = _acct_mgr.login_account(
+                _u, _p, device_fingerprint=device_fp)
+            if _ok and _uid:
+                st.session_state._current_username = _u.strip().lower()
+                _acct_info = _acct_mgr.get_account_for_user_id(_uid)
+                if _acct_info:
+                    st.session_state._current_user_bound_fp = _acct_info["bound_device"]
+                _clear_login_dialog()
+                st.success(_msg)
+                _switch_user(_uid)
+            else:
+                st.error(_msg)
+
+
+def _clear_pwd_dialog():
+    st.session_state.sx_show_pwd = False
+    for _k in ("sx_pwd_old", "sx_pwd_new"):
+        st.session_state.pop(_k, None)
+
+
+@st.dialog("🔐 修改密码", on_dismiss=_clear_pwd_dialog)
+def _change_password_dialog(uid: str):
+    with st.form("sx_pwd_form", clear_on_submit=False):
+        _old = st.text_input("原密码", type="password", key="sx_pwd_old")
+        _new = st.text_input("新密码", type="password", key="sx_pwd_new")
+        _c_ok, _c_cancel = st.columns(2)
+        with _c_ok:
+            _sub = st.form_submit_button("✅ 更新密码", type="primary", use_container_width=True)
+        with _c_cancel:
+            _cancel = st.form_submit_button("取消", use_container_width=True)
+    if _cancel:
+        _clear_pwd_dialog()
+        st.rerun()
+    if _sub:
+        _ok_pw, _msg_pw = _acct_mgr.change_password(uid, _old, _new)
+        if _ok_pw:
+            _clear_pwd_dialog()
+            st.success(_msg_pw)
+            st.rerun()
+        else:
+            st.error(_msg_pw)
+
 
 # ---- 账号面板（置于导航之后；CSS 让整个容器吸底显示）----
 # 参考 bid-buddy-dev 的设计语言重做：渐变头像 + 两列按钮 + 表单弹窗 + 解绑二次确认。
@@ -1320,7 +1592,17 @@ st.sidebar.markdown("---")
 #   登录成功后会同步把当前设备指纹登记到该账号，下次浏览器自动识别也是该用户。
 #   显示策略：已登录 → "用户 wanli" + 绑定的原始指纹 + "可跨设备同步"；
 #           未登录 → "访客 xxx"。
-with st.sidebar.container():
+# ============ 弹出效率优化（v2.9.33）：账号面板改为 fragment ============
+# 痛点：点「绑定账号/账号登录」按钮会触发整页 rerun —— 身份识别、DB 查询、
+#       页面内容全部重跑一遍，弹窗才姗姗出现（用户反馈"弹出效率有点低"）。
+# 方案：面板抽成 @st.fragment，弹窗触发留在片段内，点按钮只重跑这一小块。
+# ⚠️ 坑1：fragment 内不能写 `with st.sidebar.container()`（Streamlit 1.57 报
+#     StreamlitFragmentWidgetsNotAllowedOutsideError），必须由外层 container 调用 fragment。
+# ⚠️ 坑2：外层仍保留 st.sidebar.container()，DOM 层级不变 → 吸底 CSS 的
+#     `stVerticalBlock > :last-child` 依然命中账号面板（已用 AppTest 验证组合可行）。
+@st.fragment
+def _account_panel():
+    """侧栏账号面板（fragment）：身份卡片 + 操作按钮 + 由标志位触发的弹窗。"""
     # _acct_mgr / _bound_acct 已在导航前算好，账号面板直接复用
     _bound_acct = _acct_mgr.get_bound_account(st.session_state._device_fp)
 
@@ -1369,14 +1651,12 @@ with st.sidebar.container():
         unsafe_allow_html=True,
     )
 
-    # ============ 状态化标志：解绑二次确认 / 表单展开 ============
-    _show_bind = st.session_state.get("sx_show_bind", False)
-    _show_login = st.session_state.get("sx_show_login", False)
+    # ============ 状态化标志：解绑二次确认 ============
     _show_unbind_confirm = st.session_state.get("sx_show_unbind_confirm", False)
 
     # ============ 账号操作按钮组 ============
     if _current_username:
-        # 已登录：两列 [解绑] [切换]
+        # 已登录：两列 [解绑] [退出登录]（位置保持原样）
         with st.container():
             st.markdown("<div class='sx-acct-btns'>", unsafe_allow_html=True)
             c1, c2 = st.columns(2)
@@ -1387,12 +1667,19 @@ with st.sidebar.container():
                     st.session_state.sx_show_login = False
                     st.rerun()
             with c2:
-                if st.button("切换", key="btn_switch_acct", use_container_width=True):
-                    # 切换等同于先解绑再绑别的：直接展开登录表单即可（不立即解绑）
-                    st.session_state.sx_show_login = True
-                    st.session_state.sx_show_bind = False
-                    st.session_state.sx_show_unbind_confirm = False
-                    st.rerun()
+                if st.button("退出登录", key="btn_switch_acct", use_container_width=True):
+                    # 对齐 bid-buddy-dev：退出必须清服务端登录态，刷新后不会被登回。
+                    _ok_out, _msg_out, _guest_uid = _acct_mgr.logout_account(
+                        st.session_state._device_fp)
+                    if _ok_out and _guest_uid:
+                        st.session_state.pop("_current_username", None)
+                        st.session_state.pop("_current_user_bound_fp", None)
+                        st.session_state.sx_show_login = False
+                        st.session_state.sx_show_bind = False
+                        st.session_state.sx_show_unbind_confirm = False
+                        _switch_user(_guest_uid)
+                    else:
+                        st.error(_msg_out)
             st.markdown("</div>", unsafe_allow_html=True)
 
         # 解绑二次确认（黄色警告区）
@@ -1423,20 +1710,11 @@ with st.sidebar.container():
                         st.rerun()
                 st.markdown("</div>", unsafe_allow_html=True)
 
-        # ---- 修改密码（已登录用户可见）----
-        with st.expander("修改密码"):
-            with st.form("sx_pwd_form", clear_on_submit=True):
-                _p_old = st.text_input("原密码", type="password", key="pwd_old")
-                _p_new = st.text_input("新密码", type="password", key="pwd_new")
-                _p_sub = st.form_submit_button("更新密码", use_container_width=True)
-            if _p_sub:
-                _ok_pw, _msg_pw = _acct_mgr.change_password(
-                    st.session_state._user_id or "", _p_old, _p_new
-                )
-                if _ok_pw:
-                    st.success(_msg_pw)
-                else:
-                    st.error(_msg_pw)
+        # ---- 修改密码（已登录用户可见）：点击弹窗，参照 bid-buddy-dev ----
+        if st.button("修改密码", key="btn_show_pwd", use_container_width=True):
+            st.session_state.sx_show_pwd = True
+            st.session_state.sx_show_bind = False
+            st.session_state.sx_show_login = False
     else:
         # 未绑定：两列 [绑定账号] [账号登录]
         with st.container():
@@ -1444,77 +1722,34 @@ with st.sidebar.container():
             c1, c2 = st.columns(2)
             with c1:
                 if st.button("绑定账号", key="btn_show_bind", use_container_width=True):
-                    st.session_state.sx_show_bind = not _show_bind
+                    st.session_state.sx_show_bind = True
                     st.session_state.sx_show_login = False
-                    st.rerun()
             with c2:
                 if st.button("账号登录", key="btn_show_login", use_container_width=True):
-                    st.session_state.sx_show_login = not _show_login
+                    st.session_state.sx_show_login = True
                     st.session_state.sx_show_bind = False
-                    st.rerun()
             st.markdown("</div>", unsafe_allow_html=True)
 
-        # ---- 绑定账号表单（双密码校验）----
-        if _show_bind:
-            with st.expander("绑定账号", expanded=True):
-                st.markdown("将当前设备与一个易记的用户名绑定，方便跨设备登录。")
-                with st.form("sx_bind_form", clear_on_submit=False):
-                    _b_user = st.text_input("用户名", key="bind_username")
-                    _b_pwd = st.text_input("密码", type="password", key="bind_password")
-                    _b_pwd2 = st.text_input("确认密码", type="password", key="bind_password2")
-                    _b_submitted = st.form_submit_button("确定绑定", use_container_width=True)
-                if _b_submitted:
-                    if not _b_user or not _b_pwd:
-                        st.error("用户名和密码不能为空")
-                    elif _b_pwd != _b_pwd2:
-                        st.error("两次输入的密码不一致")
-                    else:
-                        _ok, _msg = _acct_mgr.bind_account(
-                            st.session_state._device_fp, _b_user, _b_pwd
-                        )
-                        if _ok:
-                            # 绑定成功后即视为已登录，写入 session_state
-                            st.session_state._current_username = _b_user.strip()
-                            st.session_state._current_user_bound_fp = st.session_state._device_fp
-                            st.session_state.sx_show_bind = False
-                            st.success(_msg + " 已自动登录。")
-                            st.rerun()
-                        else:
-                            st.error(_msg)
-
-        # ---- 账号登录表单 ----
-        if _show_login:
-            with st.expander("账号登录", expanded=True):
-                st.markdown("使用已绑定的用户名和密码登录。")
-                with st.form("sx_login_form", clear_on_submit=False):
-                    _l_user = st.text_input("用户名", key="login_username")
-                    _l_pwd = st.text_input("密码", type="password", key="login_password")
-                    _l_submitted = st.form_submit_button("登录", use_container_width=True)
-                if _l_submitted:
-                    if not _l_user or not _l_pwd:
-                        st.error("用户名和密码不能为空")
-                    else:
-                        # login_account 自动登记当前设备指纹到该账号
-                        _ok, _msg, _uid = _acct_mgr.login_account(
-                            _l_user, _l_pwd, device_fingerprint=st.session_state._device_fp
-                        )
-                        if _ok and _uid:
-                            # 写入 session_state：登录身份 + 该账号原始绑定指纹
-                            st.session_state._current_username = _l_user.strip()
-                            _acct_info = _acct_mgr.get_account_for_user_id(_uid)
-                            if _acct_info:
-                                st.session_state._current_user_bound_fp = _acct_info["bound_device"]
-                            st.session_state.sx_show_login = False
-                            st.success(_msg)
-                            _switch_user(_uid)
-                        else:
-                            st.error(_msg)
+    # ============ 账号弹窗渲染（参照 bid-buddy-dev：由标志位触发）============
+    # dialog 是 fragment，弹窗内交互不牵动主界面；从 sidebar 内调用是官方支持用法。
+    if st.session_state.get("sx_show_bind", False):
+        _bind_account_dialog(st.session_state._device_fp)
+    if st.session_state.get("sx_show_login", False):
+        _login_account_dialog(st.session_state._device_fp)
+    if st.session_state.get("sx_show_pwd", False):
+        _change_password_dialog(st.session_state._user_id or "")
 
     # ============ 底部版本号（居中）============
     st.markdown(
         "<div class='sx-footer'>心理咨询师考试背题系统 v2.0</div>",
         unsafe_allow_html=True,
     )
+
+
+# 外层 container 调用 fragment：保持原 DOM 层级（吸底 CSS 依赖它是侧栏最后一个顶层块），
+# 同时让面板内交互（含弹窗）只重跑片段、不再整页重跑。
+with st.sidebar.container():
+    _account_panel()
 
 # ============================
 # 页面路由（隐藏 Streamlit 默认的 pages/ 标签）
@@ -1566,3 +1801,6 @@ elif selected_key == "助记助学":
 elif selected_key == "配置管理":
     from pages.settings import show_settings
     show_settings()
+elif selected_key == "技术支持":
+    from pages.support import show_support
+    show_support()

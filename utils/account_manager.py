@@ -25,6 +25,7 @@ import hashlib
 import hmac
 import os
 import re
+import time
 import uuid
 from typing import Optional, Tuple
 
@@ -40,6 +41,20 @@ ADMIN_DEFAULT_PASSWORD = "admin"
 # 管理员 user_id 独立命名空间（与设备派生的 user_id 不冲突）
 ADMIN_USER_ID = hashlib.md5(b"exmsys_admin_account").hexdigest()[:12]
 
+# 服务端登录保持（对齐 bid-buddy-dev）：7 天滑动会话
+LOGIN_SESSION_DAYS = 7
+LOGIN_SESSION_SECONDS = LOGIN_SESSION_DAYS * 24 * 3600
+
+
+def new_user_id() -> str:
+    """生成新的 user_id（随机 12 位）。
+
+    对齐 bid-buddy-dev 的 identity.new_user_id()：
+    user_id 不再由设备指纹推导，避免知道设备标识即可推算出内部 user_id。
+    `user_id_for()` 只作为历史兼容函数保留，供老用户认领/迁移使用。
+    """
+    return uuid.uuid4().hex[:12]
+
 
 def _hash_password(password: str) -> str:
     """SHA-256 哈希密码"""
@@ -52,10 +67,11 @@ def generate_device_fingerprint(user_agent: str) -> str:
 
 
 def user_id_for(fingerprint: str) -> str:
-    """由设备指纹派生用户 id（12位）
+    """历史 user_id 派生算法（12 位）——**仅用于老用户兼容**。
 
-    ⚠️ 本算法是**兼容性契约**：改造前的老库就是用它生成 user_id 的，
-    必须保持不变，否则迁移后老用户会「换号」看到空数据。
+    ⚠️ 本算法不能再用于生成新用户 ID：任何拿到设备指纹的人都能推算出 user_id。
+    新用户一律走 new_user_id() 随机生成；这里保留只为认领改造前已存在的老用户，
+    避免迁移后「换号」导致答题数据失联。
     """
     return hashlib.md5(f"exmsys_device_{fingerprint}".encode("utf-8")).hexdigest()[:12]
 
@@ -409,16 +425,34 @@ def get_or_create_user(fingerprint: str, user_agent: str = None) -> dict:
             "role": u.get("role") or ROLE_USER,
         }
 
-    # 2) 设备未登记 → 按指纹派生 user_id 并登记
-    uid = user_id_for(fingerprint)
-    existed = bool(dao.get_user(uid))
-    if not existed:
-        dao.upsert_user(uid, role=ROLE_USER)
+    # 2) 设备未登记 —— 先尝试认领老算法下的 user_id，找不到才随机建新号。
+    # 老用户兼容：改造前的生产库用 user_id_for(fingerprint) 建号；这些行必须原样复用。
+    legacy_uid = user_id_for(fingerprint)
+    legacy_user = dao.get_user(legacy_uid) if legacy_uid else None
+    if legacy_user:
+        uid = legacy_uid
+        dao.bind_device(fingerprint, uid)
+        return {
+            "user_id": uid,
+            "created": False,
+            "source": "reused",
+            "role": legacy_user.get("role") or ROLE_USER,
+        }
+
+    # 新用户：随机 12 位 ID，彻底切断「设备指纹 → user_id」的可推导关系。
+    # 随机碰撞概率极低，但仍显式查重，避免覆盖已有用户。
+    for _ in range(32):
+        uid = new_user_id()
+        if not dao.get_user(uid):
+            break
+    else:
+        raise RuntimeError("无法生成唯一 user_id（随机碰撞次数过多）")
+    dao.upsert_user(uid, role=ROLE_USER)
     dao.bind_device(fingerprint, uid)
     return {
         "user_id": uid,
-        "created": not existed,
-        "source": "created" if not existed else "reused",
+        "created": True,
+        "source": "created",
         "role": ROLE_USER,
     }
 
@@ -446,13 +480,66 @@ class AccountManager:
         return None
 
     def is_username_taken(self, username: str) -> bool:
-        """用户名是否已被占用（不区分大小写）"""
-        return bool(self._dao.get_user_by_username(username))
+        """用户名是否已被占用（trim + lower，不区分大小写）"""
+        name = (username or "").strip().lower()
+        return bool(name) and bool(self._dao.get_user_by_username(name))
 
     def get_user_id_for_username(self, username: str) -> Optional[str]:
-        """通过用户名获取 user_id"""
-        u = self._dao.get_user_by_username(username)
+        """通过用户名获取 user_id（trim + lower）"""
+        name = (username or "").strip().lower()
+        u = self._dao.get_user_by_username(name) if name else None
         return u.get("user_id") if u else None
+
+    # ---- 登录保持（服务端 7 天滑动会话）----
+
+    def save_login_session(self, device_fp: str, user_id: str, username: str) -> bool:
+        """写入/刷新设备登录态；失败只降级为「本次会话仍登录」，不阻断主流程。"""
+        if not device_fp or not user_id:
+            return False
+        try:
+            expires_ts = int(time.time()) + LOGIN_SESSION_SECONDS
+            self._dao.save_login_session(device_fp, user_id, username or "", expires_ts)
+            return True
+        except Exception:
+            return False
+
+    def get_login_session(self, device_fp: str) -> dict:
+        """读取未过期登录态并滑动续期；异常一律按未登录处理。"""
+        if not device_fp:
+            return {}
+        try:
+            return self._dao.get_login_session(device_fp) or {}
+        except Exception:
+            return {}
+
+    def clear_login_session(self, device_fp: str) -> bool:
+        if not device_fp:
+            return False
+        try:
+            self._dao.clear_login_session(device_fp)
+            return True
+        except Exception:
+            return False
+
+    def logout_account(self, device_fingerprint: str) -> Tuple[bool, str, Optional[str]]:
+        """退出登录：清除服务端登录态，并把当前设备切回全新的游客身份。
+
+        账号本身及其题库/答题数据保留，其他已登录设备不受影响；
+        当前设备不再自动恢复到该账号，必须重新账号登录。
+        """
+        fp = (device_fingerprint or "").strip()
+        if not fp:
+            return False, "设备指纹缺失，无法退出登录", None
+        self.clear_login_session(fp)
+        for _ in range(32):
+            guest_uid = new_user_id()
+            if not self._dao.get_user(guest_uid):
+                break
+        else:
+            return False, "无法生成游客身份，请重试", None
+        self._dao.upsert_user(guest_uid, role=ROLE_USER)
+        self._dao.bind_device(fp, guest_uid)
+        return True, "已退出登录", guest_uid
 
     def get_account_for_user_id(self, user_id: str) -> Optional[dict]:
         """通过 user_id 反查账号信息（用于账号面板显示）"""
@@ -472,29 +559,33 @@ class AccountManager:
     # ---- 绑定 / 登录 / 解绑 ----
 
     def bind_account(self, device_fingerprint: str, username: str, password: str) -> Tuple[bool, str]:
-        """将当前设备对应的用户绑定到用户名/密码。一个设备只能绑定一个账号。"""
-        username = (username or "").strip()
+        """将当前设备对应的用户绑定到用户名/密码。一个设备只能绑定一个账号。
+
+        账号规则对齐 bid-buddy-dev：用户名 trim + lower，不区分大小写唯一；
+        绑定成功后立即写入服务端登录保持会话。
+        """
+        username = (username or "").strip().lower()
         if not username:
             return False, "用户名不能为空"
-        if not password:
+        if not password or not password.strip():
             return False, "密码不能为空"
         if not device_fingerprint:
             return False, "设备指纹缺失，无法绑定"
 
         uid = self._dao.get_device_user(device_fingerprint)
         if not uid:
-            # 设备还没登记用户 → 兜底创建，避免"绑定失败：设备未知"
-            uid = user_id_for(device_fingerprint)
-            self._dao.upsert_user(uid, role=ROLE_USER)
-            self._dao.bind_device(device_fingerprint, uid)
+            # 设备还没登记用户 → 走统一入口（老账号认领 / 新用户随机 ID）
+            created = get_or_create_user(device_fingerprint)
+            uid = created["user_id"]
 
         cur_user = self._dao.get_user(uid) or {}
         if cur_user.get("username"):
             return False, f"该设备已绑定账号「{cur_user['username']}」，一个设备只能绑定一个账号"
-        if username.lower() == ADMIN_USERNAME or self.is_username_taken(username):
+        if username == ADMIN_USERNAME or self.is_username_taken(username):
             return False, f"用户名「{username}」已被使用，请更换"
 
         self._dao.upsert_user(uid, username=username, password_hash=_hash_password(password))
+        self.save_login_session(device_fingerprint, uid, username)
         return True, f"账号「{username}」绑定成功！"
 
     def login_account(self, username: str, password: str,
@@ -504,7 +595,7 @@ class AccountManager:
         成功后**自动把当前设备登记到该账号**，解决「在新设备登录后下次浏览器
         自动识别仍落到匿名用户」的问题。一个账号可绑定多个设备。
         """
-        username = (username or "").strip()
+        username = (username or "").strip().lower()
         if not username or not password:
             return False, "用户名和密码不能为空", None
 
@@ -519,8 +610,10 @@ class AccountManager:
             old_uid = self._dao.get_device_user(device_fingerprint)
             self._dao.bind_device(device_fingerprint, uid)
             suffix = f"（已自动将当前设备登记到该账号，原用户：{old_uid or '无'}）" if old_uid else "（已自动登记当前设备）"
+            self.save_login_session(device_fingerprint, uid, u.get("username") or username)
             return True, f"登录成功，欢迎 {u.get('username')}！{suffix}", uid
 
+        self.save_login_session(device_fingerprint, uid, u.get("username") or username)
         return True, f"登录成功，欢迎 {u.get('username')}！", uid
 
     def unbind_account(self, device_fingerprint: str) -> Tuple[bool, str]:
@@ -534,6 +627,7 @@ class AccountManager:
         if u.get("role") == ROLE_ADMIN:
             return False, "管理员账号不可解绑"
         self._dao.clear_user_account(uid)
+        self.clear_login_session(device_fingerprint)
         return True, "账号解绑成功（学习数据已保留）"
 
     def change_password(self, user_id: str, old_password: str, new_password: str) -> Tuple[bool, str]:
