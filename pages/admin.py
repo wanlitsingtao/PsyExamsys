@@ -136,16 +136,35 @@ def _page_overview():
     st.markdown("### 用户增长")
     _stat_row([
         ("累计用户", stats["users_total"], "账号 + 设备游客"),
-        ("今日新增", stats["users_new_today"], "按 users.created_at 的日期"),
-        ("近 7 天新增", stats["users_new_7d"], "含今日"),
-        ("近 30 天新增", stats["users_new_30d"], "含今日"),
+        ("今日新增", stats["users_new_today"], "按 users.created_at 的北京时间自然日"),
+        ("近 7 天新增", stats["users_new_7d"], "含今日，北京时间"),
+        ("近 30 天新增", stats["users_new_30d"], "含今日，北京时间"),
     ])
-    st.bar_chart(
-        pd.DataFrame({"新增用户": stats["new_users"]}, index=stats["dates"]),
-        height=220,
+    # v2.9.38：参照 bid-buddy-dev —— 范围切换 + 新增/累计双视图。
+    # 两图分开画：新增量级小、累计量级大，混在一张图会把新增压成平线。
+    growth_range = st.selectbox(
+        "统计范围", ("近 7 天", "近 30 天", "近 90 天", "全部时间"),
+        index=1, key="admin_user_growth_range",
     )
-    if not any(stats["new_users"]):
-        st.caption(f"近 14 天无新增用户；近 30 天新增 {stats['users_new_30d']} 人。")
+    growth_days = {"近 7 天": 7, "近 30 天": 30, "近 90 天": 90, "全部时间": 0}[growth_range]
+    growth_series = stats["user_growth"]
+    if growth_days:
+        growth_series = growth_series[-growth_days:]
+    if growth_series:
+        growth_df = pd.DataFrame(growth_series).set_index("date")
+        growth_col1, growth_col2 = st.columns(2)
+        with growth_col1:
+            st.caption("每日新增用户（北京时间自然日，与「今日新增」同源）")
+            st.bar_chart(growth_df["new_users"], height=220)
+        with growth_col2:
+            st.caption("累计注册用户（含统计范围之前的注册）")
+            st.line_chart(growth_df["total_users"], height=220)
+        st.caption(
+            "口径：按 users.created_at 换算北京时间后分日统计；无注册时间/时间非法的记录不进图。"
+            "切换统计范围只影响图表，不影响上方指标。"
+        )
+    else:
+        st.info("暂无可统计的用户注册时间数据，无法绘制增长趋势。")
 
     st.markdown("### 系统使用")
     _stat_row([

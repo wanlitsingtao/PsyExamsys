@@ -26,11 +26,14 @@ import sqlite3
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 # 服务端登录保持（对齐 bid-buddy-dev）：7 天滑动窗口
 LOGIN_SESSION_DAYS = 7
 LOGIN_SESSION_SECONDS = LOGIN_SESSION_DAYS * 24 * 3600
+
+# 用户增长统计统一按北京时间自然日（v2.9.38，对齐 bid-buddy-dev 看板口径）
+BEIJING_TZ = timezone(timedelta(hours=8))
 
 # 常量（本地定义，避免循环导入）
 # 数据目录可用环境变量 EXMSYS_DATA_DIR 覆盖 —— 两个用途：
@@ -3263,6 +3266,34 @@ class SQLiteDataAccess(DataAccess):
         except (ValueError, OSError, OverflowError):
             return ""
 
+    @staticmethod
+    def _beijing_day(value) -> str:
+        """把 users.created_at 归一成【北京时间】自然日 YYYY-MM-DD（v2.9.38）。
+
+        为什么不能直接用 _stat_day()：created_at 是 datetime.now().isoformat() 写的裸串，
+        本机（GMT+8）写的就是北京时间，而云端容器（UTC）写的是 UTC 时刻。
+        规则：带时区的按 astimezone(+8)；裸串看当前进程时区——UTC 环境平移 +8h，
+        GMT+8 环境原样取（绝不二次平移）；Unix 秒串先转本地 aware 再换算。
+        空值 / 解析失败返回 ''，不进统计，也不抛错。
+        """
+        if value is None or value == "":
+            return ""
+        s = str(value).strip()
+        try:
+            if re.match(r"^\d{4}-\d{2}-\d{2}", s):
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            else:
+                dt = datetime.fromtimestamp(float(s))
+                if dt.tzinfo is None:
+                    dt = dt.astimezone()
+        except (ValueError, TypeError, OSError, OverflowError):
+            return ""
+        if dt.tzinfo is None:
+            if datetime.now().astimezone().utcoffset() == timedelta(0):
+                dt += timedelta(hours=8)
+            return dt.strftime("%Y-%m-%d")
+        return dt.astimezone(BEIJING_TZ).strftime("%Y-%m-%d")
+
     def get_admin_overview_stats(self, days=14) -> dict:
         """管理后台概览的只读统计：用户增长 + 答题使用（SQLite / PG 共用）。
 
@@ -3271,16 +3302,20 @@ class SQLiteDataAccess(DataAccess):
         时间取回，用 _stat_day() 统一归一，两边结果才一致。
         """
         days = max(1, min(int(days or 14), 90))
+        # v2.9.38：用户统计走北京时间日界；答题统计仍走本地日界，两边互不干扰。
         today = datetime.now().date()
+        today_cn = datetime.now(BEIJING_TZ).date()
         labels = [(today - timedelta(days=days - 1 - i)).isoformat()
                   for i in range(days)]
+        growth_labels = [(today_cn - timedelta(days=days - 1 - i)).isoformat()
+                         for i in range(days)]
         cutoff = labels[0]
 
         conn = self._get_conn()
         try:
             cur = conn.cursor()
             cur.execute("SELECT created_at FROM users")
-            created = [self._stat_day(r[0]) for r in cur.fetchall()]
+            created = [self._beijing_day(r[0]) for r in cur.fetchall()]
             cur.execute("SELECT COUNT(*) FROM answer_records")
             answers_total = int(cur.fetchone()[0] or 0)
             cur.execute(
@@ -3295,7 +3330,11 @@ class SQLiteDataAccess(DataAccess):
             d = (today - timedelta(days=n - 1)).isoformat()
             return bool(day) and d <= day <= today.isoformat()
 
-        new_by_day = {d: 0 for d in labels}
+        def _in_window_cn(day: str, n: int) -> bool:
+            d = (today_cn - timedelta(days=n - 1)).isoformat()
+            return bool(day) and d <= day <= today_cn.isoformat()
+
+        new_by_day = {d: 0 for d in growth_labels}
         for day in created:
             if day in new_by_day:
                 new_by_day[day] += 1
@@ -3304,15 +3343,34 @@ class SQLiteDataAccess(DataAccess):
             if day in ans_by_day:
                 ans_by_day[day] += 1
 
+        # 用户增长曲线（v2.9.38）：与「今日新增」同源，按北京时间连续补零到今天。
+        # 从最早注册日起算，页面只做尾部切片 —— total_users 天然含窗口前基线，
+        # 不必为「近 7/30/90/全部」各查一次库。未来日期与非法日期不进图。
+        valid_days = [d for d in created if d and d <= today_cn.isoformat()]
+        counts = {}
+        for day in valid_days:
+            counts[day] = counts.get(day, 0) + 1
+        growth_series = []
+        cursor = date.fromisoformat(min(valid_days)) if valid_days else today_cn
+        cumulative = 0
+        while cursor <= today_cn:
+            key = cursor.isoformat()
+            n = counts.get(key, 0)
+            cumulative += n
+            growth_series.append({"date": key, "new_users": n, "total_users": cumulative})
+            cursor += timedelta(days=1)
+
         return {
             "days": days,
-            "dates": labels,
-            "new_users": [new_by_day[d] for d in labels],
+            "dates": labels,               # 答题趋势用（本地日界，v2.9.38 不动）
+            "growth_dates": growth_labels,  # 用户增长用（北京时间日界）
+            "new_users": [new_by_day[d] for d in growth_labels],
+            "user_growth": growth_series,
             "answers": [ans_by_day[d] for d in labels],
             "users_total": len(created),
-            "users_new_today": sum(1 for d in created if d == today.isoformat()),
-            "users_new_7d": sum(1 for d in created if _in_window(d, 7)),
-            "users_new_30d": sum(1 for d in created if _in_window(d, 30)),
+            "users_new_today": sum(1 for d in created if d == today_cn.isoformat()),
+            "users_new_7d": sum(1 for d in created if _in_window_cn(d, 7)),
+            "users_new_30d": sum(1 for d in created if _in_window_cn(d, 30)),
             "active_today": len({u for u, d in recent if d == today.isoformat()}),
             "active_7d": len({u for u, d in recent if _in_window(d, 7)}),
             "answers_today": sum(1 for _, d in recent if d == today.isoformat()),
