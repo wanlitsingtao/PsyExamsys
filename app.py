@@ -2,6 +2,7 @@
 心理咨询师考试背题系统 - 主入口
 本地 C/S 版 (Streamlit 单机应用)
 """
+import base64
 import streamlit as st
 import streamlit.components.v1 as components
 import sys
@@ -1485,7 +1486,15 @@ def _bind_account_dialog(device_fp: str):
         with _col_qr:
             with st.container(key="sx_bind_gzh"):
                 if _GZH_IMAGE_PATH.exists():
-                    st.image(str(_GZH_IMAGE_PATH), width=150)
+                    # v2.9.39：不用 st.image(本地路径) —— 它走 /_stcore/media 资源地址，
+                    # 云端 1.57 在 dialog 内偶发取不到图片源（前端破图 + 一个 "0"）。
+                    # base64 data URI 直接内嵌字节，不依赖媒体服务，本地/云端表现一致。
+                    _gzh_b64 = base64.b64encode(_GZH_IMAGE_PATH.read_bytes()).decode("ascii")
+                    st.markdown(
+                        f'<img src="data:image/png;base64,{_gzh_b64}" width="150" '
+                        f'alt="公众号二维码" style="display:block;margin:0 auto">',
+                        unsafe_allow_html=True,
+                    )
                 else:
                     # 图片缺失不能让绑定流程不可用：降级为文字提示并继续。
                     st.caption("二维码加载失败")

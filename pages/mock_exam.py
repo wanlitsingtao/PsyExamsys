@@ -398,6 +398,8 @@ def _start_subject(subject_key):
     st.session_state.mock_end_time = time.time() + cfg["time_minutes"] * 60
     st.session_state.mock_last_auto_save = time.time()  # 自动保存计时起点
     st.session_state.mock_confirm_submit = False
+    st.session_state.pop("mock_confirm_fresh", None)
+    st.session_state.pop("mock_confirm_go", None)
     st.session_state.mock_session_id = session_id
     st.session_state.mock_type_boundaries = {
         "single_end": single_end,
@@ -457,6 +459,8 @@ def _resume_mock_draft(draft: dict):
     st.session_state.mock_end_time = time.time() + max(remaining_seconds, 60)
     st.session_state.mock_last_auto_save = time.time()  # 自动保存计时起点
     st.session_state.mock_confirm_submit = False
+    st.session_state.pop("mock_confirm_fresh", None)
+    st.session_state.pop("mock_confirm_go", None)
     st.session_state.mock_state = subject_key
     # 标记草稿ID，提交时删除
     st.session_state.mock_draft_id = draft.get("draft_id", "")
@@ -475,6 +479,13 @@ def _show_exam_subject(subject_key):
     # 🩸 片段入口必须重新校正用户身份：fragment 重跑不执行 app.py，
     # 而 _current_user_id 是模块级全局，可能被同进程其他 session 覆盖（串号）。
     sync_session_identity()
+    # 🩸 提交确认提示只在触发它的那一轮显示：此后任何交互（继续答题 / 翻题 / 选答案 /
+    #    标记 …）都会重跑本片段并自动清掉，避免警告条一直挂在答题区。
+    #    fresh = 点「提交试卷」那一轮；go = 点「确认提交」那一轮（必须保留确认块）。
+    _fresh = st.session_state.pop("mock_confirm_fresh", False)
+    _go = st.session_state.pop("mock_confirm_go", False)
+    if not (_fresh or _go):
+        st.session_state.mock_confirm_submit = False
     # ---- 自动保存：每 5 分钟静默保存 ----
     _now = time.time()
     if _now - st.session_state.get("mock_last_auto_save", _now) >= 300:
@@ -524,7 +535,7 @@ def _show_exam_subject(subject_key):
             keys_to_clear = [
                 "mock_subject", "mock_questions", "mock_current",
                 "mock_answers", "mock_marked", "mock_start_time", "mock_end_time",
-                "mock_confirm_submit", "mock_session_id", "mock_type_boundaries",
+                "mock_confirm_submit", "mock_confirm_fresh", "mock_confirm_go", "mock_session_id", "mock_type_boundaries",
                 "mock_result", "mock_prev_result", "mock_stats_cache",
                 "mock_case_backgrounds",
             ]
@@ -764,13 +775,18 @@ def _show_exam_subject(subject_key):
         nav_cols[2].button("💾 保存", key="nav_save", use_container_width=True,
                            on_click=lambda: _save_mock_draft(subject_key))
         nav_cols[3].button("📤 提交试卷", key="nav_submit", use_container_width=True, type="primary",
-                           on_click=lambda: st.session_state.update(mock_confirm_submit=True))
+                           on_click=lambda: st.session_state.update(
+                               mock_confirm_submit=True, mock_confirm_fresh=True))
 
         if st.session_state.get("mock_confirm_submit"):
             unanswered = total_q - len(st.session_state.mock_answers)
             st.warning(f"⚠️ 还有 {unanswered} 题未答，确认提交吗？（未答题不计为错题，但本题不得分）")
             col_c1, col_c2 = st.columns(2)
-            if col_c1.button("✅ 确认提交", use_container_width=True):
+            # 提交动作必须在脚本体内执行：on_click 回调里 st.rerun() 是 no-op
+            # （_finish_subject 内部会整页 st.rerun()）。on_click 只打一次性标记，
+            # 让片段入口保留本块（见入口 _go）。
+            if col_c1.button("✅ 确认提交", use_container_width=True,
+                             on_click=lambda: st.session_state.update(mock_confirm_go=True)):
                 _finish_subject(subject_key)
             col_c2.button("❌ 继续答题", use_container_width=True,
                           on_click=lambda: st.session_state.update(mock_confirm_submit=False))
@@ -1299,7 +1315,7 @@ def _reset_mock_exam():
     keys_to_clear = [
         "mock_state", "mock_subject", "mock_questions", "mock_current",
         "mock_answers", "mock_start_time", "mock_end_time",
-        "mock_confirm_submit", "mock_session_id", "mock_type_boundaries",
+        "mock_confirm_submit", "mock_confirm_fresh", "mock_confirm_go", "mock_session_id", "mock_type_boundaries",
         "mock_result", "mock_prev_result", "mock_final_results",
         "mock_subject_results", "mock_case_missing",
         "mock_stats_cache", "mock_case_backgrounds",

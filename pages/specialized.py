@@ -263,6 +263,8 @@ def _start_specialized(questions, category):
     st.session_state.spec_last_auto_save = time.time()  # 自动保存计时起点
     st.session_state.spec_category = category
     st.session_state.spec_confirm_submit = False
+    st.session_state.pop("spec_confirm_fresh", None)
+    st.session_state.pop("spec_confirm_go", None)
     st.session_state.spec_type_boundaries = {
         "single_end": single_end,
         "multi_end": multi_end,
@@ -294,6 +296,8 @@ def _resume_spec_draft(draft, questions):
     st.session_state.spec_mode = draft.get("mode", "specialized")
     st.session_state.spec_type_boundaries = draft.get("type_boundaries", {"single_end": 0, "multi_end": 0})
     st.session_state.spec_confirm_submit = False
+    st.session_state.pop("spec_confirm_fresh", None)
+    st.session_state.pop("spec_confirm_go", None)
     st.session_state.spec_state = "running"
     st.session_state.spec_last_auto_save = time.time()  # 自动保存计时起点
     # 标记当前是从草稿恢复的，用于提交时删除草稿
@@ -312,6 +316,14 @@ def _show_spec_running():
     # 🩸 片段入口必须重新校正用户身份：fragment 重跑不执行 app.py，
     # 而 _current_user_id 是模块级全局，可能被同进程其他 session 覆盖（串号）。
     sync_session_identity()
+    # 🩸 提交确认提示只在触发它的那一轮显示：此后任何交互（继续答题 / 翻题 / 选答案 /
+    #    标记 …）都会重跑本片段并自动清掉，避免警告条一直挂在答题区。
+    #    fresh = 点「提交所有答案」那一轮；go = 点「确认提交」那一轮（必须保留确认块，
+    #    否则按钮不在新一轮树里、脚本体的 if button() 命中不到）。
+    _fresh = st.session_state.pop("spec_confirm_fresh", False)
+    _go = st.session_state.pop("spec_confirm_go", False)
+    if not (_fresh or _go):
+        st.session_state.spec_confirm_submit = False
     # ---- 自动保存：每 5 分钟静默保存 ----
     _now = time.time()
     if _now - st.session_state.get("spec_last_auto_save", _now) >= 300:
@@ -566,6 +578,7 @@ def _show_spec_running():
 
         def _confirm_submit():
             st.session_state.spec_confirm_submit = True
+            st.session_state.spec_confirm_fresh = True
 
         # key 前缀 nav_* 供手机端 CSS 定位这一行（≤640px 折成 2×2），四个答题页统一命名
         nav_cols[0].button("◀ 上一题", key="nav_prev", use_container_width=True,
@@ -580,7 +593,11 @@ def _show_spec_running():
             unanswered = total_q - len(st.session_state.spec_answers)
             st.warning(f"⚠️ 还有 {unanswered} 题未答，确认提交吗？未答题将计为错误。")
             col_c1, col_c2 = st.columns(2)
-            if col_c1.button("✅ 确认提交", use_container_width=True):
+            # 提交动作必须在脚本体内执行：on_click 回调里 st.rerun() 是 no-op，
+            # 会弹 "Calling st.rerun() within a callback is a no-op." 且不整页刷新。
+            # on_click 只打一次性标记，让片段入口保留本块（见入口 _go）。
+            if col_c1.button("✅ 确认提交", use_container_width=True,
+                             on_click=lambda: st.session_state.update(spec_confirm_go=True)):
                 _finish_specialized()
                 st.rerun()
             col_c2.button("❌ 继续答题", use_container_width=True,
@@ -882,6 +899,13 @@ def _show_spec_result():
             keys_to_clear = [k for k in st.session_state if k.startswith("spec_") and k not in keep_keys]
             for key in keys_to_clear:
                 del st.session_state[key]
+            if mode == "comprehensive":
+                # v2.9.44：综合训练「再来一次」直达答题页 —— 复用开始页的抽题入口，
+                # 重新抽一轮并把 spec_state 置为 running（函数内部 st.rerun()）。
+                # 局部 import 避免与 pages/comprehensive.py 形成模块级循环导入。
+                from pages.comprehensive import _start_comprehensive
+                _start_comprehensive(st.session_state.questions)
+                # 抽不到题时 _start_comprehensive 只把状态置 idle 并返回，此处兜底重跑
             st.rerun()
         if col2.button("返回", key="spec_result_home", use_container_width=True, type="primary"):
             st.session_state.spec_state = "idle"

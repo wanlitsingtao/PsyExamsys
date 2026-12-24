@@ -456,6 +456,13 @@ def _show_wrong_practice():
     # 🩸 片段入口必须重新校正用户身份：fragment 重跑不执行 app.py，
     # 而 _current_user_id 是模块级全局，可能被同进程其他 session 覆盖（串号）。
     sync_session_identity()
+    # 🩸 提交确认提示只在触发它的那一轮显示：此后任何交互（继续答题 / 翻题 / 选答案 /
+    #    标记 …）都会重跑本片段并自动清掉，避免警告条一直挂在答题区。
+    #    fresh = 点「提交全部答案」那一轮；go = 点「确认提交」那一轮（必须保留确认块）。
+    _fresh = st.session_state.pop("wb_confirm_fresh", False)
+    _go = st.session_state.pop("wb_confirm_go", False)
+    if not (_fresh or _go):
+        st.session_state.wb_confirm_submit = False
     # 缓存答题统计（避免每题渲染时重复读盘），同时按 exam_type 隔离并在切换后刷新
     if ("wb_stats_cache" not in st.session_state or
             st.session_state.get("wb_stats_cache_exam_type") != _exam_type):
@@ -504,6 +511,8 @@ def _show_wrong_practice():
         st.session_state.wb_regenerate = False
         st.session_state.wb_cached_total = wrong_stats["total"]
         st.session_state.wb_confirm_submit = False
+        st.session_state.pop("wb_confirm_fresh", None)
+        st.session_state.pop("wb_confirm_go", None)
 
     wq = st.session_state.get("wb_questions")
     if not wq:
@@ -538,7 +547,7 @@ def _show_wrong_practice():
         if st.button("返回", key="wb_back_practice", use_container_width=True):
             for key in ["wb_mode", "wb_questions", "wb_wrong_counts", "wb_answers", "wb_submitted", "wb_results",
                          "wb_marked", "wb_uncertain", "wb_current", "wb_regenerate", "wb_confirm_submit", "wb_confirm_clear",
-                         "wb_card_filter"]:
+                         "wb_confirm_fresh", "wb_confirm_go", "wb_card_filter"]:
                 st.session_state.pop(key, None)
             st.rerun()
 
@@ -807,13 +816,17 @@ def _show_wrong_practice():
 
         if not is_submitted:
             nav_cols[2].button("📤 提交全部答案", key="nav_submit", use_container_width=True, type="primary",
-                               on_click=lambda: st.session_state.update(wb_confirm_submit=True))
+                               on_click=lambda: st.session_state.update(
+                                   wb_confirm_submit=True, wb_confirm_fresh=True))
 
         if st.session_state.get("wb_confirm_submit"):
             unanswered = total_q - len(st.session_state.wb_answers)
             st.warning(f"⚠️ 还有 {unanswered} 题未答，确认提交吗？未答题将计为错误。")
             col_c1, col_c2 = st.columns(2)
-            if col_c1.button("✅ 确认提交", use_container_width=True):
+            # 提交动作必须在脚本体内执行：on_click 回调里 st.rerun() 是 no-op。
+            # on_click 只打一次性标记，让片段入口保留本块（见入口 _go）。
+            if col_c1.button("✅ 确认提交", use_container_width=True,
+                             on_click=lambda: st.session_state.update(wb_confirm_go=True)):
                 _submit_wrongbook()
                 st.rerun()
             col_c2.button("❌ 继续答题", use_container_width=True,
@@ -936,7 +949,8 @@ def _show_wrong_practice():
             # 重新出题
             st.session_state.wb_regenerate = True
             # 清除提交相关状态
-            for k in ("wb_submitted", "wb_results", "wb_confirm_submit", "wb_confirm_clear"):
+            for k in ("wb_submitted", "wb_results", "wb_confirm_submit", "wb_confirm_clear",
+                      "wb_confirm_fresh", "wb_confirm_go"):
                 st.session_state.pop(k, None)
             st.rerun()
         if op_col2.button("返回", key="wb_result_back", use_container_width=True):
@@ -945,7 +959,7 @@ def _show_wrong_practice():
             for k in ("wb_submitted", "wb_results", "wb_questions",
                        "wb_answers", "wb_wrong_counts", "wb_current",
                        "wb_marked", "wb_uncertain", "wb_regenerate",
-                       "wb_confirm_submit", "wb_confirm_clear",
+                       "wb_confirm_submit", "wb_confirm_clear", "wb_confirm_fresh", "wb_confirm_go",
                        "wb_cached_total",
                        "wb_card_filter"):
                 st.session_state.pop(k, None)

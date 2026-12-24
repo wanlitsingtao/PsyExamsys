@@ -2546,6 +2546,30 @@ class SQLiteDataAccess(DataAccess):
             s["retention_due"] = False
         return s
 
+    def _last_answer_flags(self, cur, uid, qid=None):
+        """从答题流水取「每题最后一次作答」的 (is_correct, timestamp)。
+
+        v2.9.45：「上次答错」以 answer_records 为唯一真相，不分 mode（专项/综合/巩固/
+        模拟考/错题本/旧 exam/study 都算），也不按 exam_type 过滤 —— question_id 全局
+        唯一，按 uid (+ 可选 qid) 定位不会串库；老流水的 exam_type 有迁移补值，过滤反而
+        可能漏掉最后一次作答。
+        排序用自增 id 倒序而非 timestamp 字符串：id 由库生成、插入顺序即时间顺序，不受
+        历史时间格式影响；timestamp 只作为 last_answer_time 带回（遗忘预警口径用）。
+        一次窗口查询拿全量，避免「每题查一次库」。
+        """
+        sql = ("SELECT question_id, is_correct, timestamp FROM ("
+               "  SELECT question_id, is_correct, timestamp,"
+               "         ROW_NUMBER() OVER (PARTITION BY question_id ORDER BY id DESC) rn"
+               "  FROM answer_records WHERE user_id = ?")
+        args = [uid]
+        if qid:
+            sql += " AND question_id = ?"
+            args.append(qid)
+        sql += ") WHERE rn = 1"
+        cur.execute(sql, tuple(args))
+        return {row["question_id"]: (bool(row["is_correct"]), row["timestamp"])
+                for row in cur.fetchall()}
+
     def load_question_stats(self, exam_type=None, user_id=None) -> dict:
         uid = self._uid(user_id)
         conn = self._get_conn()
@@ -2556,6 +2580,9 @@ class SQLiteDataAccess(DataAccess):
             else:
                 cur.execute("SELECT * FROM question_stats WHERE user_id = ?", (uid,))
             rows = cur.fetchall()
+            # 🩸 last_correct / last_answer_time 以流水最后一次作答为准（v2.9.45），
+            #    统计列只是冗余汇总，可能与流水脱节；标签、抽题档位、遗忘预警共用此口径。
+            flags = self._last_answer_flags(cur, uid)
             stats = {}
             now = datetime.now()
             threshold = get_retention_threshold(self.db_path, uid)
@@ -2573,6 +2600,8 @@ class SQLiteDataAccess(DataAccess):
                     "self_uncertainty": row["self_uncertainty"],
                     "first_answer_time": row["first_answer_time"],
                 }
+                if qid in flags:
+                    s["last_correct"], s["last_answer_time"] = flags[qid]
                 # 动态计算 retention_due（与「提交后增量 merge」共用同一处口径）
                 self._apply_retention_due(s, uid, now, threshold)
                 stats[qid] = s
@@ -2666,6 +2695,10 @@ class SQLiteDataAccess(DataAccess):
                 "self_uncertainty": row["self_uncertainty"],
                 "first_answer_time": row["first_answer_time"],
             }
+            # 与 load_question_stats 同源：单题读也以流水最后一次作答为准
+            flags = self._last_answer_flags(cur, uid, qid=question_id)
+            if question_id in flags:
+                s["last_correct"], s["last_answer_time"] = flags[question_id]
             self._apply_retention_due(s, uid)
             return s
         finally:
@@ -2753,6 +2786,39 @@ class SQLiteDataAccess(DataAccess):
             else:
                 cur.execute("SELECT * FROM answer_records WHERE user_id = ? ORDER BY id", (uid,))
             return [dict(row) for row in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def load_recent_question_ids(self, rounds=3, user_id=None) -> list:
+        """取最近 rounds 轮（按 session_id 去重）出过的题号及出现次数。
+
+        v2.9.40 跨轮冷却用：只读最近 1200 条流水（每轮最多 250 题，3 轮足够），
+        避免全量读 3 万行 answer_records。SQLite 与 PG 共用（PG 继承本方法，
+        ? 占位符由 PgCursor 自动翻译为 %s）；id 为自增主键，DESC 即插入顺序倒序。
+        返回 [(question_id, 出现次数), ...]。
+        """
+        uid = self._uid(user_id)
+        max_rounds = max(1, int(rounds or 3))
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT session_id, question_id FROM answer_records "
+                "WHERE user_id = ? ORDER BY id DESC LIMIT 1200",
+                (uid,))
+            seen_sessions = set()
+            counts = {}
+            for row in cur.fetchall():
+                sid = row["session_id"] or ""
+                qid = row["question_id"] or ""
+                if not sid or not qid:
+                    continue
+                if sid not in seen_sessions:
+                    if len(seen_sessions) >= max_rounds:
+                        break
+                    seen_sessions.add(sid)
+                counts[qid] = counts.get(qid, 0) + 1
+            return list(counts.items())
         finally:
             conn.close()
 

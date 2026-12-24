@@ -11,6 +11,7 @@ import os
 import random
 import shutil
 import time
+from collections import Counter
 from pathlib import Path
 from datetime import datetime
 
@@ -133,6 +134,8 @@ _rerun_cache_questions = None
 _rerun_cache_questions_user = None
 _rerun_cache_stats = {}  # 按 exam_type 分别缓存
 _rerun_cache_stats_user = None
+_rerun_cache_recent_qids = None  # 最近 N 轮出过的题号计数（跨轮冷却用）
+_rerun_cache_recent_qids_user = None
 _rerun_cache_version = 0
 
 # 游客（未绑定账号）只读公共题库：用一个不存在的 owner 短码传给 DAO，
@@ -163,11 +166,14 @@ def invalidate_rerun_cache():
     """每次 Streamlit rerun 开始时调用，清除数据缓存"""
     global _rerun_cache_questions, _rerun_cache_questions_user
     global _rerun_cache_stats, _rerun_cache_stats_user, _rerun_cache_version
+    global _rerun_cache_recent_qids, _rerun_cache_recent_qids_user
     global _version_cache_value
     _rerun_cache_questions = None
     _rerun_cache_questions_user = None
     _rerun_cache_stats = {}
     _rerun_cache_stats_user = None
+    _rerun_cache_recent_qids = None
+    _rerun_cache_recent_qids_user = None
     _rerun_cache_version += 1
     _version_cache_value = None  # 每帧重新读一次题库版本号（跨用户改动可见）
 
@@ -1313,76 +1319,213 @@ def backup_data():
 # 题目抽取工具
 # ============================
 
-def _priority_sample(question_list, count, wrong_ids=None, stats=None):
+# 六档优先级的每轮配额占比（v2.9.41，用户确认的顺序）
+#   tier 0 错题本（绝对优先、全量先抽，不参与配额）
+#   tier 1 上次答错 > tier 2 从未答过 > tier 3 掌握不牢
+#   > tier 4 遗忘预警 > tier 5 其他
+# 为什么 tier 1 不能像 tier 0 那样全量先抽：实测上次答错 170 题 > 每轮 60 题，
+# 全量先抽会让「从未答过 / 掌握不牢 / 遗忘预警」全部饿死，等于把 v2.9.40
+# 修好的覆盖度问题再犯一次，也毁掉「让久未答题获得复习机会」的初衷。
+# 配额只决定「每档拿几个名额」；顺位高低体现在人均入选概率：
+# tier1 170 题分 30% 名额 ≈ 10.6%/题，tier4 4180 题分 28% ≈ 0.4%/题，差约 26 倍。
+# tier4 给 28%（略高于 tier3）是刻意保底：用户明确要求遗忘预警降顺位但不能失去复习机会。
+_PRIORITY_TIER_RATIOS = {1: 0.30, 2: 0.12, 3: 0.22, 4: 0.28, 5: 0.08}
+
+# 跨轮冷却：最近 3 轮内出过的题，每多出 1 轮权重乘以该系数（软降权，非硬禁）
+_PRIORITY_COOLDOWN_ROUNDS = 3
+_PRIORITY_COOLDOWN_FACTOR = 0.45
+
+
+def _load_recent_question_ids(rounds=_PRIORITY_COOLDOWN_ROUNDS):
+    """取最近 rounds 轮出过的题号→出现轮数（跨轮冷却用）。
+
+    ⚠️ 只在真实应用上下文（_dao 已初始化）才查库；离线单元测试里 _dao=None，
+    直接返回空 Counter，保证 _priority_sample 可纯函数离线运行。
+    结果按 user_id 做 per-rerun 缓存，一次抽题的 4 次题型调用只查一次库。
+    任何异常都降级为「无冷却」，绝不让抽题因统计查询失败而崩。
     """
-    按优先级从题目列表中抽取 count 道题。
-    四级分组：
-      Group 0（答错≥答对，仍在错题本）> Group 1（从未答过）> Group 2（仅答对1次/猜对防护）> Group 3（其余）
-      Group 3 内部五级子排序（2026-10-20 插入「不确定」一档，排在遗忘预警之后）：
-        sub=0 遗忘预警（retention_due=True，距上次答对>=阈值天）>
-        sub=1 不确定（self_uncertainty > 0，答题者自评没把握）>
-        sub=2 不稳定（消退型/波动型）>
-        sub=3 上次答错 >
-        sub=4 普通
+    global _rerun_cache_recent_qids, _rerun_cache_recent_qids_user
+    if _dao is None:
+        return {}
+    if (_rerun_cache_recent_qids is not None
+            and _rerun_cache_recent_qids_user == _current_user_id):
+        return _rerun_cache_recent_qids
+    try:
+        if hasattr(_dao, "load_recent_question_ids"):
+            rows = _dao.load_recent_question_ids(rounds=rounds)
+        else:
+            # 兼容旧 DAO：只在确实存在该方法时走轻量查询
+            return {}
+        cnt = Counter()
+        for qid, times in rows:
+            if qid:
+                cnt[qid] += int(times or 1)
+        _rerun_cache_recent_qids = cnt
+        _rerun_cache_recent_qids_user = _current_user_id
+        return cnt
+    except Exception:
+        return {}
 
-    ⚠️「不确定」只在 Group 3 内部生效：它**不改变四个 group 的归属**，
-    所以错题本成员（Group 0）、新题（Group 1）、猜对防护（Group 2）的内部次序不受影响。
-    一题同时命中多档时取**最高的那一档**（先判遗忘预警，再判不确定，……）。
 
-    同级内部排序：正确率升序（低优先） → 答题次数升序（少优先） → wrong降序 → random
+def _allocate_priority_quotas(sizes: dict, total: int, ratios: dict) -> dict:
+    """按 ratios 把 total 个名额分给各档，受各档题量 sizes 约束，空档额度自动重分配。"""
+    quotas = {k: 0 for k in sizes}
+    remaining = max(0, int(total))
+    active = {k for k in sizes if sizes[k] > 0}
+    while remaining > 0 and active:
+        rsum = sum(ratios.get(k, 1.0) for k in active) or 1.0
+        gave = 0
+        for k in list(active):
+            raw = remaining * ratios.get(k, 1.0) / rsum
+            take = min(sizes[k] - quotas[k], int(raw))
+            if take > 0:
+                quotas[k] += take
+                gave += take
+        if gave == 0:
+            # 名额小于各档配额取整值时（如单题型只抽 1 题），按「配额占比最高」
+            # 补 1，而不是按剩余容量最大 —— 后者会让低顺位的大档反超高顺位档，
+            # 与六档顺序语义冲突（实测：上次答错 1 题 vs 掌握不牢 2 题时，
+            # 旧兜底把唯一名额给了第 4 档）。容量只作同权重时的次级排序。
+            k = max(active, key=lambda x: (ratios.get(x, 1.0), sizes[x] - quotas[x]))
+            quotas[k] += 1
+            gave = 1
+        remaining -= gave
+        active = {k for k in active if quotas[k] < sizes[k]}
+    return quotas
+
+
+def _weighted_sample_without_replacement(items: list, k: int, weight_fn) -> list:
+    """按 weight_fn 做不放回加权随机抽样（Efraimidis-Spirakis 算法）。
+
+    为什么不用「排序取前 N」：确定性全序会把整轮锁定在同一个
+    (正确率, 作答次数) 窄带（用户实测一轮 60 题全是 8 次），
+    连续几轮看似在换题，实际始终在同一批特征里打转。
+    加权随机让每道题都有非零机会，同时高权重题显著更易入选。
+    """
+    if k <= 0 or not items:
+        return []
+    keyed = []
+    for q in items:
+        wt = max(1e-6, float(weight_fn(q)))
+        keyed.append((random.random() ** (1.0 / wt), q))
+    keyed.sort(key=lambda x: x[0], reverse=True)
+    return [q for _, q in keyed[:min(k, len(keyed))]]
+
+
+def _priority_sample(question_list, count, wrong_ids=None, stats=None, recent_qids=None):
+    """
+    按六档优先级从题目列表中抽取 count 道题（v2.9.41：用户确认顺序 + 分层配额 + 加权随机）。
+
+    【六档顺序（用户 2026-12-24 确认，命中多档取最高一档）】
+      tier 0 错题本（wrong > 0 且 wrong >= correct）      —— 绝对优先、全量先抽
+      tier 1 上次答错（last_correct is False）
+      tier 2 从未答过（correct == 0 且 wrong == 0）
+      tier 3 掌握不牢（不稳定 / 不确定 / 猜对防护；用户确认「掌握不牢包括不确定」）
+      tier 4 遗忘预警（retention_due）
+      tier 5 其他
+
+    【执行机制（沿用 v2.9.40 已批准的分层配额 + 加权随机）】
+      tier 0 全量先抽；tier 1~5 按 _PRIORITY_TIER_RATIOS 分配剩余名额，
+      空档额度自动重分配；每档内按连续权重做不放回加权随机抽样：
+        遗忘强度（距上次答对天数/阈值，连续）+ 薄弱度(1-正确率) +
+        低频补偿(1/(1+作答次数)) + 不确定/不稳定/上次答错加成 +
+        最近 N 轮出过软降权（冷却）。
+      ⚠️ tier 1 实测 170 题 > 每轮 60 题，若也全量先抽会饿死后面四档；
+      顺位高低由「人均入选概率」体现，而非绝对填满。遗忘预警降到第 5 位
+      但保留 28% 保底名额，用户要求的「久未答题获得复习机会」不被牺牲。
+      代价：同档内从「绝对顺序」变为「概率优先」，换来跨轮覆盖度与不撞题。
     """
     if not question_list or count <= 0:
         return []
 
-    # 加载辅助数据（允许外部传入以复用，减少 I/O）
     if stats is None:
         stats = load_question_stats()
+    if recent_qids is None:
+        recent_qids = _load_recent_question_ids()
 
-    # 计算每道题的优先级分数
-    scored = []
+    try:
+        from utils.data_access import get_retention_threshold
+        threshold = max(1, int(get_retention_threshold(user_id=_current_user_id) or 5))
+    except Exception:
+        threshold = 5
+    now = datetime.now()
+
+    # 1) 按六档顺序互斥归类（命中最高档）
+    tiers = {i: [] for i in range(6)}
     for q in question_list:
         qid = q.get("id", "")
-        s = stats.get(qid, {"correct_count": 0, "wrong_count": 0})
-        wrong = s.get("wrong_count", 0)
-        correct = s.get("correct_count", 0)
-        total_ans = wrong + correct
+        s = stats.get(qid, {}) or {}
+        wrong = int(s.get("wrong_count") or 0)
+        correct = int(s.get("correct_count") or 0)
+        uncertain = float(s.get("self_uncertainty") or 0) > 0
+        unstable = bool(s.get("unstable", False))
 
-        # 四级分组
         if wrong > 0 and wrong >= correct:
-            group = 0  # 仍在错题本
+            tier = 0                                   # 1 错题
+        elif s.get("last_correct") is False:
+            tier = 1                                   # 2 上次答错
         elif correct == 0 and wrong == 0:
-            group = 1  # 从未答过
-        elif correct == 1 and wrong == 0:
-            group = 2  # 猜对防护（仅答对1次）
+            tier = 2                                   # 3 从未答过
+        elif unstable or uncertain or (correct == 1 and wrong == 0):
+            tier = 3                                   # 4 掌握不牢（含猜对防护）
+        elif s.get("retention_due"):
+            tier = 4                                   # 5 遗忘预警
         else:
-            group = 3  # 其余
+            tier = 5                                   # 6 其他
+        tiers[tier].append(q)
 
-        # Group 3 内部子排序（五级，命中多档时取最高一档）
-        sub = 4  # 默认普通
-        if group == 3:
-            retention_due = s.get("retention_due", False)
-            uncertain = (s.get("self_uncertainty") or 0) > 0
-            unstable = s.get("unstable", False)
-            last_correct = s.get("last_correct")
-            if retention_due:
-                sub = 0  # 遗忘预警最高
-            elif uncertain:
-                sub = 1  # 自评不确定（v2.9.11：蒙对了但心里没底的题）
-            elif unstable:
-                sub = 2  # 不稳定
-            elif last_correct is False:
-                sub = 3  # 上次答错
-            else:
-                sub = 4
+    # 2) 每题的连续权重（仅用于同档内抽样，不跨档比较）
+    def weight_of(q):
+        s = stats.get(q.get("id", ""), {}) or {}
+        c = max(0, int(s.get("correct_count") or 0))
+        w = max(0, int(s.get("wrong_count") or 0))
+        tot = c + w
+        weakness = 1.0 - (c / tot if tot else 0.0)
+        low_freq = 1.0 / (1.0 + tot)
 
-        accuracy = correct / total_ans if total_ans > 0 else 0.0
+        forget = 0.0
+        if s.get("last_correct") and s.get("last_answer_time"):
+            try:
+                gap = (now - datetime.fromisoformat(str(s["last_answer_time"]))).days
+                forget = min(max(0.0, float(gap)) / threshold, 4.0)
+            except (ValueError, TypeError, OverflowError):
+                forget = 0.0
+        if s.get("retention_due"):
+            forget = max(forget, 1.0)  # 兼容只给布尔、不给时间字段的调用方
 
-        # 排序: group → sub → accuracy↑ → total_ans↑ → -wrong↓ → random
-        scored.append((group, sub, accuracy, total_ans, -wrong, random.random(), q))
+        bonus = 1.0
+        if (float(s.get("self_uncertainty") or 0)) > 0:
+            bonus += 0.5
+        if s.get("unstable", False):
+            bonus += 0.3
+        if s.get("last_correct") is False:
+            bonus += 0.4
 
-    scored.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4], x[5]))
+        times = int(recent_qids.get(q.get("id", ""), 0) or 0) if recent_qids else 0
+        cooldown = _PRIORITY_COOLDOWN_FACTOR ** min(times, _PRIORITY_COOLDOWN_ROUNDS)
+        return max(0.05, (0.5 + 1.2 * forget + 1.5 * weakness + 1.0 * low_freq) * bonus * cooldown)
 
-    return [q for _, _, _, _, _, _, q in scored[:count]]
+    selected = []
+    remaining = int(count)
+
+    # 3) tier 0 错题本绝对优先、全量先抽
+    if remaining > 0 and tiers[0]:
+        take = min(remaining, len(tiers[0]))
+        selected.extend(_weighted_sample_without_replacement(tiers[0], take, weight_of))
+        remaining -= take
+
+    # 4) tier 1~5 按配额 + 层内加权随机（空档额度自动重分配）
+    if remaining > 0:
+        tier_sizes = {t: len(tiers[t]) for t in range(1, 6)}
+        quotas = _allocate_priority_quotas(tier_sizes, remaining, _PRIORITY_TIER_RATIOS)
+        for t in range(1, 6):
+            take = quotas.get(t, 0)
+            if take > 0:
+                selected.extend(
+                    _weighted_sample_without_replacement(tiers[t], take, weight_of)
+                )
+
+    return selected
 
 
 def _balanced_sample_by_type(questions_by_cat, total_count, wrong_ids=None, stats=None):

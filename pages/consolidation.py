@@ -153,6 +153,8 @@ def _generate_consol_questions():
     st.session_state.consol_submitted = False
     st.session_state.consol_results = {}
     st.session_state.consol_confirm_submit = False
+    st.session_state.pop("consol_confirm_fresh", None)
+    st.session_state.pop("consol_confirm_go", None)
     st.session_state.consol_state = "running"
     st.session_state.consol_last_auto_save = time.time()  # 自动保存计时起点
     if "consol_card_filter" in st.session_state:
@@ -230,6 +232,8 @@ def _resume_consol_draft(draft: dict):
     st.session_state.consol_current = draft.get("current_idx", 0)
     st.session_state.consol_submitted = False
     st.session_state.consol_confirm_submit = False
+    st.session_state.pop("consol_confirm_fresh", None)
+    st.session_state.pop("consol_confirm_go", None)
     st.session_state.consol_draft_id = draft.get("draft_id", "")
     st.session_state.consol_state = "running"
     st.session_state.consol_last_auto_save = time.time()  # 自动保存计时起点
@@ -252,6 +256,13 @@ def _show_consolidation_running():
     # 🩸 片段入口必须重新校正用户身份：fragment 重跑不执行 app.py，
     # 而 _current_user_id 是模块级全局，可能被同进程其他 session 覆盖（串号）。
     sync_session_identity()
+    # 🩸 提交确认提示只在触发它的那一轮显示：此后任何交互（继续答题 / 翻题 / 选答案 /
+    #    标记 …）都会重跑本片段并自动清掉，避免警告条一直挂在答题区。
+    #    fresh = 点「提交所有答案」那一轮；go = 点「确认提交」那一轮（必须保留确认块）。
+    _fresh = st.session_state.pop("consol_confirm_fresh", False)
+    _go = st.session_state.pop("consol_confirm_go", False)
+    if not (_fresh or _go):
+        st.session_state.consol_confirm_submit = False
     # ---- 自动保存：每 5 分钟静默保存 ----
     _now = time.time()
     if _now - st.session_state.get("consol_last_auto_save", _now) >= 300:
@@ -481,6 +492,7 @@ def _show_consolidation_running():
 
         def _confirm_submit():
             st.session_state.consol_confirm_submit = True
+            st.session_state.consol_confirm_fresh = True
 
         # key 前缀 nav_* 供手机端 CSS 定位这一行（≤640px 折成 2×2），四个答题页统一命名
         nav_cols[0].button("◀ 上一题", key="nav_prev", use_container_width=True,
@@ -496,7 +508,10 @@ def _show_consolidation_running():
             unanswered = total_q - answered
             st.warning(f"⚠️ 还有 {unanswered} 题未答，确认提交吗？未答题将计为错误。")
             col_c1, col_c2 = st.columns(2)
-            if col_c1.button("✅ 确认提交", use_container_width=True):
+            # 提交动作必须在脚本体内执行：on_click 回调里 st.rerun() 是 no-op。
+            # on_click 只打一次性标记，让片段入口保留本块（见入口 _go）。
+            if col_c1.button("✅ 确认提交", use_container_width=True,
+                             on_click=lambda: st.session_state.update(consol_confirm_go=True)):
                 _submit_consolidation()
                 st.rerun()
             col_c2.button("❌ 继续答题", use_container_width=True,
