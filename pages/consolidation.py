@@ -77,33 +77,10 @@ def _generate_consol_questions():
     retention_list = mastery.get("retention_list", [])
     unstable_list = mastery.get("unstable_list", [])
 
-    # 去重合并：消退型 → 遗忘预警 → 波动型 → 不确定题目
+    # 去重合并（2026-12-24 用户确认）：不确定题目 → 消退型 → 波动型 → 遗忘预警
     seen = set()
     combined = []
-    # 1. 消退型（答对过又答错，最需关注）
-    for item in unstable_list:
-        if item.get("unstable_type") != "消退型":
-            continue
-        qid = item["question_id"]
-        if qid not in seen:
-            seen.add(qid)
-            combined.append(item)
-    # 2. 遗忘预警（上次答对，复习到期）
-    for item in retention_list:
-        qid = item["question_id"]
-        if qid not in seen:
-            seen.add(qid)
-            combined.append(item)
-    # 3. 波动型（对错交替，掌握不稳定，放到遗忘预警之后）
-    for item in unstable_list:
-        if item.get("unstable_type") != "波动型":
-            continue
-        qid = item["question_id"]
-        if qid not in seen:
-            seen.add(qid)
-            combined.append(item)
-    # 4. 不确定题目（用户自标记，已按 uncertainty_score 降序，标记次数越多优先级越高）
-    #    若同一题已在前三级中出现，跳过；只补充前三级尚未涵盖的不确定题目
+    # 1. 不确定题目（用户自标记，已按 uncertainty_score 降序，标记次数越多优先级越高）
     uncertain_qs = load_uncertain_questions(exam_type=st.session_state.get("exam_type", "心理学会咨询师四级"))
     for uq in uncertain_qs:
         qid = uq["id"]
@@ -114,6 +91,28 @@ def _generate_consol_questions():
                 "unstable_type": "不确定题目",
                 "uncertainty_score": uq.get("uncertainty_score", 0),
             })
+    # 2. 消退型（答对过又答错，最需关注）
+    for item in unstable_list:
+        if item.get("unstable_type") != "消退型":
+            continue
+        qid = item["question_id"]
+        if qid not in seen:
+            seen.add(qid)
+            combined.append(item)
+    # 3. 波动型（对错交替，掌握不稳定）
+    for item in unstable_list:
+        if item.get("unstable_type") != "波动型":
+            continue
+        qid = item["question_id"]
+        if qid not in seen:
+            seen.add(qid)
+            combined.append(item)
+    # 4. 遗忘预警（上次答对，复习到期；放到最后）
+    for item in retention_list:
+        qid = item["question_id"]
+        if qid not in seen:
+            seen.add(qid)
+            combined.append(item)
 
     # 取最多 N 题（N 由系统设置「每轮巩固练习总数」决定，默认 60）
     _consol_cfg = load_config()
@@ -131,7 +130,7 @@ def _generate_consol_questions():
             tags[item["question_id"]] = tag
 
     # 题型顺序固定为 单选 → 多选 → 判断 → 案例题（2026-09-29 用户要求：不要随机顺序）；
-    # 同类题内部保持既有优先级顺序（消退型 > 遗忘预警 > 波动型 > 不确定题目）——
+    # 同类题内部保持既有优先级顺序（不确定题目 > 消退型 > 波动型 > 遗忘预警）——
     # Python 的 sort 是**稳定**排序，故组内次序不变。
     selected.sort(key=lambda _q: _TYPE_ORDER.get(_q.get("type"), 99))
 
@@ -175,15 +174,15 @@ def _show_consol_start():
 
     # 说明文案：抽题规则 + 每轮数量（2026-11-10 用户要求把单句说明丰富成通俗描述）。
     # 数量取系统设置的真实值（consol_per_round，默认 60，可在配置页调 10~200），
-    # 优先级顺序必须与 _generate_consol_questions 的合并顺序一致（消退型 > 遗忘预警 > 波动型 > 不确定）。
+    # 优先级顺序必须与 _generate_consol_questions 的合并顺序一致（不确定 > 消退型 > 波动型 > 遗忘预警）。
     _per_round = int(load_config().get("consol_per_round", 60) or 60)
     st.markdown(
         "巩固练习专挑你**掌握不牢**的题来练。系统按下面的优先级从答题记录里选题，"
         "排在前面的题先入选，不够再由后面的补上：\n\n"
-        "1. **消退型** —— 以前答对过、最近又答错的题（最优先）；\n"
-        "2. **遗忘预警** —— 答对过、但隔得较久快忘的题（复习到期）；\n"
+        "1. **不确定题** —— 你做题时自己标记过「不确定」的题（标记次数越多越靠前，最优先）；\n"
+        "2. **消退型** —— 以前答对过、最近又答错的题；\n"
         "3. **波动型** —— 时对时错、反复不定的题；\n"
-        "4. **不确定题** —— 你做题时自己标记过「不确定」的题（标记次数越多越靠前）。\n\n"
+        "4. **遗忘预警** —— 答对过、但隔得较久快忘的题（复习到期，放到最后）。\n\n"
         f"每轮最多 **{_per_round} 题**（在「配置管理 → 系统设置」可调，10~200 题），"
         "符合条件的不够时有多少练多少；做题顺序固定为**单选 → 多选 → 判断 → 案例题**，"
         "同类题内按上述优先级排列。"

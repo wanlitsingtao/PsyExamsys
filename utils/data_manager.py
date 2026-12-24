@@ -1319,20 +1319,10 @@ def backup_data():
 # 题目抽取工具
 # ============================
 
-# 六档优先级 + 其余档位配额占比（v2.9.41 定顺序，v2.9.46 改 tier 1 全量）
-#   tier 0 错题本、tier 1 上次答错：绝对优先、全量先抽，不参与配额、不受 count 限制
-#   tier 2 从未答过 > tier 3 掌握不牢 > tier 4 遗忘预警 > tier 5 其他：按下列比例分剩余名额
-# 【为什么改成全量】v2.9.41 时 tier1 只给 30% 配额，理由是候选 170 题 > 每轮 60 题、
-# 全量会饿死后面四档。用户 2026-12-24 明确推翻该权衡：「一次性把上次答错题抽完，
-# 不考虑题目数量，用户可以增加题量；目的是把掌握不好的题优先复习完、消化掉之后，
-# 其他优先级的题再按优先级抽取排进来」。故一轮题数会超过配置题量（实测 121 > 60），
-# 这正是需求本身；答对后 last_correct 变 True 自动退出 tier1，其余档位下轮自然补进。
-# 【为什么保留 1: 0.30】字典是 v2.9.41 已确认的六档定义，保留作历史记录与文档对应；
-# 实际配额分配只传 tier 2~5，_allocate_priority_quotas 会自动按 12/22/28/8 归一。
-# tier4 给 28%（略高于 tier3）是刻意保底：用户明确要求遗忘预警降顺位但不能失去复习机会。
+# 2026-12-24 用户确认简化：主抽题收敛为「错题/上次答错 → 从未答过 → 最久未答优先(LRU)」。
+# 波动/消退/自评不确定等掌握度属性不再参与通用抽题，集中在「巩固练习」专项处理；
+# 配额表与跨轮冷却不再是主抽题机制。下列常量与辅助函数仅保留供历史验证脚本兼容。
 _PRIORITY_TIER_RATIOS = {1: 0.30, 2: 0.12, 3: 0.22, 4: 0.28, 5: 0.08}
-
-# 跨轮冷却：最近 3 轮内出过的题，每多出 1 轮权重乘以该系数（软降权，非硬禁）
 _PRIORITY_COOLDOWN_ROUNDS = 3
 _PRIORITY_COOLDOWN_FACTOR = 0.45
 
@@ -1415,129 +1405,67 @@ def _weighted_sample_without_replacement(items: list, k: int, weight_fn) -> list
 
 def _priority_sample(question_list, count, wrong_ids=None, stats=None, recent_qids=None):
     """
-    按六档优先级从题目列表中抽取 count 道题（v2.9.41：用户确认顺序 + 分层配额 + 加权随机）。
+    三段式出题优先级（2026-12-24 用户确认简化，替代原六档+配额+冷却）：
 
-    【六档顺序（用户 2026-12-24 确认，命中多档取最高一档）】
-      tier 0 错题本（wrong > 0 且 wrong >= correct）      —— 绝对优先、全量先抽
-      tier 1 上次答错（last_correct is False）
-      tier 2 从未答过（correct == 0 且 wrong == 0）
-      tier 3 掌握不牢（不稳定 / 不确定 / 猜对防护；用户确认「掌握不牢包括不确定」）
-      tier 4 遗忘预警（retention_due）
-      tier 5 其他
+      1) 错题本（wrong_count > 0 且 wrong_count >= correct_count）→ 上次答错
+         （last_correct is False）：绝对优先、按档序全量先抽，受 count 硬上限截断；
+      2) 从未答过（correct == 0 且 wrong == 0）：优先补齐覆盖盲区；
+      3) 其余：按「距上次答题时间」最久未答优先（LRU 轮转）。
 
-    【执行机制（v2.9.46：薄弱题先全量消化，其余沿用 v2.9.40 分层配额 + 加权随机）】
-      tier 0 错题本 + tier 1 上次答错 **绝对优先、全量先抽，不受 count 限制**
-      （用户 2026-12-24 明确：把掌握不好的题优先复习完、消化掉，
-        其他优先级再排进来；一轮题量不够由用户在配置里增加）。
-      抽完后若还有剩余名额 = max(0, count - 已抽数)，tier 2~5 按
-      _PRIORITY_TIER_RATIOS（12/22/28/8 归一）分配，空档额度自动重分配；
-      每档内按连续权重做不放回加权随机抽样：
-        遗忘强度（距上次答对天数/阈值，连续）+ 薄弱度(1-正确率) +
-        低频补偿(1/(1+作答次数)) + 不确定/不稳定/上次答错加成 +
-        最近 N 轮出过软降权（冷却）。
-      ⚠️ 因此 count 只是「其余档位的名额」，不再是本函数返回长度上限：
-      tier 0+1 实测 121 题 > 一轮 60 题时本轮即返回 121 题；这些题答对后
-      last_correct 变 True 自动退出 tier 1，下一轮其余档位自然补进来。
-      ⚠️ count <= 0 仍在入口直接返回空：这是「该题型本轮不出题」的既有开关
-      （综合训练/模拟考的案例题 indefinite_count=0，案例由 extract_case_questions 单独追加），
-      不能因为全量先抽就把案例题凭空塞进卷面、破坏题型规则。
-      同档内从「绝对顺序」变为「概率优先」，换来跨轮覆盖度与不撞题。
+    【为什么这么简化】波动/消退/自评不确定等掌握度属性集中在「巩固练习」处理，
+    通用抽题（模拟考/综合练习/专项训练）不再重复解释这些属性。
+    【为什么不会锁死】LRU 按 last_answer_time 精确时间戳升序，答完即刷新该时间戳，
+    这题自动排到队尾，下一轮自然轮到其他题，无需配额表与跨轮冷却系数即可全覆盖。
+    【为什么不用确定性全序】同档内做随机打散、时间戳并列时随机，避免把整轮锁在
+    同一批题里（历史上「排序取前 N」曾出现一轮 60 题全是答过 8 次的题）。
+    【count 语义】本函数返回长度上限，任何档位都不得撑破；第 1 段的「全量」
+    指「优先取完、抽到名额用尽为止」，超出的留到下一轮。
     """
     if not question_list or count <= 0:
         return []
-
     if stats is None:
         stats = load_question_stats()
-    if recent_qids is None:
-        recent_qids = _load_recent_question_ids()
 
-    try:
-        from utils.data_access import get_retention_threshold
-        threshold = max(1, int(get_retention_threshold(user_id=_current_user_id) or 5))
-    except Exception:
-        threshold = 5
-    now = datetime.now()
-
-    # 1) 按六档顺序互斥归类（命中最高档）
-    tiers = {i: [] for i in range(6)}
+    # 1) 三段归类（互斥）
+    wrong_book, last_wrong, fresh, rest = [], [], [], []
     for q in question_list:
-        qid = q.get("id", "")
-        s = stats.get(qid, {}) or {}
-        wrong = int(s.get("wrong_count") or 0)
-        correct = int(s.get("correct_count") or 0)
-        uncertain = float(s.get("self_uncertainty") or 0) > 0
-        unstable = bool(s.get("unstable", False))
-
-        if wrong > 0 and wrong >= correct:
-            tier = 0                                   # 1 错题
-        elif s.get("last_correct") is False:
-            tier = 1                                   # 2 上次答错
-        elif correct == 0 and wrong == 0:
-            tier = 2                                   # 3 从未答过
-        elif unstable or uncertain or (correct == 1 and wrong == 0):
-            tier = 3                                   # 4 掌握不牢（含猜对防护）
-        elif s.get("retention_due"):
-            tier = 4                                   # 5 遗忘预警
-        else:
-            tier = 5                                   # 6 其他
-        tiers[tier].append(q)
-
-    # 2) 每题的连续权重（仅用于同档内抽样，不跨档比较）
-    def weight_of(q):
         s = stats.get(q.get("id", ""), {}) or {}
-        c = max(0, int(s.get("correct_count") or 0))
-        w = max(0, int(s.get("wrong_count") or 0))
-        tot = c + w
-        weakness = 1.0 - (c / tot if tot else 0.0)
-        low_freq = 1.0 / (1.0 + tot)
+        c, w = int(s.get("correct_count") or 0), int(s.get("wrong_count") or 0)
+        if w > 0 and w >= c:
+            wrong_book.append(q)                       # 第 1 段：错题本
+        elif s.get("last_correct") is False:
+            last_wrong.append(q)                       # 第 1 段：上次答错
+        elif c == 0 and w == 0:
+            fresh.append(q)                            # 第 2 段：从未答过
+        else:
+            rest.append(q)                             # 第 3 段：其余按 LRU
 
-        forget = 0.0
-        if s.get("last_correct") and s.get("last_answer_time"):
-            try:
-                gap = (now - datetime.fromisoformat(str(s["last_answer_time"]))).days
-                forget = min(max(0.0, float(gap)) / threshold, 4.0)
-            except (ValueError, TypeError, OverflowError):
-                forget = 0.0
-        if s.get("retention_due"):
-            forget = max(forget, 1.0)  # 兼容只给布尔、不给时间字段的调用方
+    def _last_ts(q):
+        s = stats.get(q.get("id", ""), {}) or {}
+        t = s.get("last_answer_time") or s.get("first_answer_time")
+        if not t:
+            return 0.0
+        try:
+            return datetime.fromisoformat(str(t)).timestamp()
+        except (ValueError, TypeError, OverflowError):
+            return 0.0
 
-        bonus = 1.0
-        if (float(s.get("self_uncertainty") or 0)) > 0:
-            bonus += 0.5
-        if s.get("unstable", False):
-            bonus += 0.3
-        if s.get("last_correct") is False:
-            bonus += 0.4
-
-        times = int(recent_qids.get(q.get("id", ""), 0) or 0) if recent_qids else 0
-        cooldown = _PRIORITY_COOLDOWN_FACTOR ** min(times, _PRIORITY_COOLDOWN_ROUNDS)
-        return max(0.05, (0.5 + 1.2 * forget + 1.5 * weakness + 1.0 * low_freq) * bonus * cooldown)
-
+    # 2) 按段序抽取；段内随机打散，避免确定性全序锁死
     selected = []
+    remaining = int(count)
+    for bucket in (wrong_book, last_wrong, fresh):
+        if remaining <= 0:
+            break
+        take = min(remaining, len(bucket))
+        if take > 0:
+            random.shuffle(bucket)
+            selected.extend(bucket[:take])
+            remaining -= take
 
-    # 3) tier 0 错题本 + tier 1 上次答错：绝对优先、全量先抽（不受 count 限制）
-    #    为什么不受 count 限制：用户要「一次性把上次答错的题抽完，不考虑题目数量」，
-    #    优先把掌握不好的题消化掉；一轮题量不够由用户在配置里增加。
-    #    全量仍走加权采样（k = len(items)）以打乱块内顺序，避免固定全序窄带。
-    for t in (0, 1):
-        if tiers[t]:
-            selected.extend(
-                _weighted_sample_without_replacement(tiers[t], len(tiers[t]), weight_of)
-            )
-
-    # 4) 剩余名额才给 tier 2~5：沿用 v2.9.41 已批准的配额 + 层内加权随机
-    #    （tier 1 的 0.30 保留在字典里作为历史定义，但不再参与配额分配；
-    #     _allocate_priority_quotas 会按剩余 active 档的 ratios 之和自动归一）
-    remaining = max(0, int(count) - len(selected))
-    if remaining > 0:
-        tier_sizes = {t: len(tiers[t]) for t in range(2, 6)}
-        quotas = _allocate_priority_quotas(tier_sizes, remaining, _PRIORITY_TIER_RATIOS)
-        for t in range(2, 6):
-            take = quotas.get(t, 0)
-            if take > 0:
-                selected.extend(
-                    _weighted_sample_without_replacement(tiers[t], take, weight_of)
-                )
+    # 3) 剩余名额：最久未答优先，时间戳并列时随机打散
+    if remaining > 0 and rest:
+        rest.sort(key=lambda q: (_last_ts(q), random.random()))
+        selected.extend(rest[:remaining])
 
     return selected
 
