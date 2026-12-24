@@ -1319,15 +1319,16 @@ def backup_data():
 # 题目抽取工具
 # ============================
 
-# 六档优先级的每轮配额占比（v2.9.41，用户确认的顺序）
-#   tier 0 错题本（绝对优先、全量先抽，不参与配额）
-#   tier 1 上次答错 > tier 2 从未答过 > tier 3 掌握不牢
-#   > tier 4 遗忘预警 > tier 5 其他
-# 为什么 tier 1 不能像 tier 0 那样全量先抽：实测上次答错 170 题 > 每轮 60 题，
-# 全量先抽会让「从未答过 / 掌握不牢 / 遗忘预警」全部饿死，等于把 v2.9.40
-# 修好的覆盖度问题再犯一次，也毁掉「让久未答题获得复习机会」的初衷。
-# 配额只决定「每档拿几个名额」；顺位高低体现在人均入选概率：
-# tier1 170 题分 30% 名额 ≈ 10.6%/题，tier4 4180 题分 28% ≈ 0.4%/题，差约 26 倍。
+# 六档优先级 + 其余档位配额占比（v2.9.41 定顺序，v2.9.46 改 tier 1 全量）
+#   tier 0 错题本、tier 1 上次答错：绝对优先、全量先抽，不参与配额、不受 count 限制
+#   tier 2 从未答过 > tier 3 掌握不牢 > tier 4 遗忘预警 > tier 5 其他：按下列比例分剩余名额
+# 【为什么改成全量】v2.9.41 时 tier1 只给 30% 配额，理由是候选 170 题 > 每轮 60 题、
+# 全量会饿死后面四档。用户 2026-12-24 明确推翻该权衡：「一次性把上次答错题抽完，
+# 不考虑题目数量，用户可以增加题量；目的是把掌握不好的题优先复习完、消化掉之后，
+# 其他优先级的题再按优先级抽取排进来」。故一轮题数会超过配置题量（实测 121 > 60），
+# 这正是需求本身；答对后 last_correct 变 True 自动退出 tier1，其余档位下轮自然补进。
+# 【为什么保留 1: 0.30】字典是 v2.9.41 已确认的六档定义，保留作历史记录与文档对应；
+# 实际配额分配只传 tier 2~5，_allocate_priority_quotas 会自动按 12/22/28/8 归一。
 # tier4 给 28%（略高于 tier3）是刻意保底：用户明确要求遗忘预警降顺位但不能失去复习机会。
 _PRIORITY_TIER_RATIOS = {1: 0.30, 2: 0.12, 3: 0.22, 4: 0.28, 5: 0.08}
 
@@ -1424,16 +1425,23 @@ def _priority_sample(question_list, count, wrong_ids=None, stats=None, recent_qi
       tier 4 遗忘预警（retention_due）
       tier 5 其他
 
-    【执行机制（沿用 v2.9.40 已批准的分层配额 + 加权随机）】
-      tier 0 全量先抽；tier 1~5 按 _PRIORITY_TIER_RATIOS 分配剩余名额，
-      空档额度自动重分配；每档内按连续权重做不放回加权随机抽样：
+    【执行机制（v2.9.46：薄弱题先全量消化，其余沿用 v2.9.40 分层配额 + 加权随机）】
+      tier 0 错题本 + tier 1 上次答错 **绝对优先、全量先抽，不受 count 限制**
+      （用户 2026-12-24 明确：把掌握不好的题优先复习完、消化掉，
+        其他优先级再排进来；一轮题量不够由用户在配置里增加）。
+      抽完后若还有剩余名额 = max(0, count - 已抽数)，tier 2~5 按
+      _PRIORITY_TIER_RATIOS（12/22/28/8 归一）分配，空档额度自动重分配；
+      每档内按连续权重做不放回加权随机抽样：
         遗忘强度（距上次答对天数/阈值，连续）+ 薄弱度(1-正确率) +
         低频补偿(1/(1+作答次数)) + 不确定/不稳定/上次答错加成 +
         最近 N 轮出过软降权（冷却）。
-      ⚠️ tier 1 实测 170 题 > 每轮 60 题，若也全量先抽会饿死后面四档；
-      顺位高低由「人均入选概率」体现，而非绝对填满。遗忘预警降到第 5 位
-      但保留 28% 保底名额，用户要求的「久未答题获得复习机会」不被牺牲。
-      代价：同档内从「绝对顺序」变为「概率优先」，换来跨轮覆盖度与不撞题。
+      ⚠️ 因此 count 只是「其余档位的名额」，不再是本函数返回长度上限：
+      tier 0+1 实测 121 题 > 一轮 60 题时本轮即返回 121 题；这些题答对后
+      last_correct 变 True 自动退出 tier 1，下一轮其余档位自然补进来。
+      ⚠️ count <= 0 仍在入口直接返回空：这是「该题型本轮不出题」的既有开关
+      （综合训练/模拟考的案例题 indefinite_count=0，案例由 extract_case_questions 单独追加），
+      不能因为全量先抽就把案例题凭空塞进卷面、破坏题型规则。
+      同档内从「绝对顺序」变为「概率优先」，换来跨轮覆盖度与不撞题。
     """
     if not question_list or count <= 0:
         return []
@@ -1506,19 +1514,25 @@ def _priority_sample(question_list, count, wrong_ids=None, stats=None, recent_qi
         return max(0.05, (0.5 + 1.2 * forget + 1.5 * weakness + 1.0 * low_freq) * bonus * cooldown)
 
     selected = []
-    remaining = int(count)
 
-    # 3) tier 0 错题本绝对优先、全量先抽
-    if remaining > 0 and tiers[0]:
-        take = min(remaining, len(tiers[0]))
-        selected.extend(_weighted_sample_without_replacement(tiers[0], take, weight_of))
-        remaining -= take
+    # 3) tier 0 错题本 + tier 1 上次答错：绝对优先、全量先抽（不受 count 限制）
+    #    为什么不受 count 限制：用户要「一次性把上次答错的题抽完，不考虑题目数量」，
+    #    优先把掌握不好的题消化掉；一轮题量不够由用户在配置里增加。
+    #    全量仍走加权采样（k = len(items)）以打乱块内顺序，避免固定全序窄带。
+    for t in (0, 1):
+        if tiers[t]:
+            selected.extend(
+                _weighted_sample_without_replacement(tiers[t], len(tiers[t]), weight_of)
+            )
 
-    # 4) tier 1~5 按配额 + 层内加权随机（空档额度自动重分配）
+    # 4) 剩余名额才给 tier 2~5：沿用 v2.9.41 已批准的配额 + 层内加权随机
+    #    （tier 1 的 0.30 保留在字典里作为历史定义，但不再参与配额分配；
+    #     _allocate_priority_quotas 会按剩余 active 档的 ratios 之和自动归一）
+    remaining = max(0, int(count) - len(selected))
     if remaining > 0:
-        tier_sizes = {t: len(tiers[t]) for t in range(1, 6)}
+        tier_sizes = {t: len(tiers[t]) for t in range(2, 6)}
         quotas = _allocate_priority_quotas(tier_sizes, remaining, _PRIORITY_TIER_RATIOS)
-        for t in range(1, 6):
+        for t in range(2, 6):
             take = quotas.get(t, 0)
             if take > 0:
                 selected.extend(
@@ -1583,9 +1597,9 @@ def _balanced_sample_by_type(questions_by_cat, total_count, wrong_ids=None, stat
 def extract_questions(questions, dan_count=40, duo_count=30, pan_count=30,
                       indefinite_count=0, shuffle_types=False, stats=None):
     """
-    从题库中按题型比例抽取题目（含优先级排序：错题 > 未做题 > 答对题）
-    - 按指定数量抽取每种题型
-    - 不足时全部抽取
+    从题库中按题型比例抽取题目（v2.9.46 六档优先级）
+    - 各题型数量是「其余档位」的名额：错题本 + 上次答错全量先抽，不受此数量限制
+    - 其余档位不足时全部抽取
     - 默认按 单选→多选→判断→案例题 顺序排列（不混排）
     - shuffle_types=True 时打乱题型顺序（保持同类题内部连续）
     - 支持案例题 (案例题)
