@@ -1522,30 +1522,199 @@ def _balanced_sample_by_type(questions_by_cat, total_count, wrong_ids=None, stat
     return selected
 
 
-def extract_questions(questions, dan_count=40, duo_count=30, pan_count=30,
-                      indefinite_count=0, shuffle_types=False, stats=None):
+_MOCK_DECK_CONFIG_KEY = "mock_decks"
+
+
+def _load_mock_decks(user_id=None):
+    """读取当前用户的模拟考试洗牌袋状态（存 user_config 单键，不新建表）"""
+    try:
+        raw = _get_dao().get_user_config_value(_MOCK_DECK_CONFIG_KEY, {}, user_id=user_id)
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_mock_decks(decks, user_id=None):
+    """持久化模拟考试洗牌袋状态"""
+    _get_dao().set_user_config_value(_MOCK_DECK_CONFIG_KEY, decks, user_id=user_id)
+
+
+def _deck_refill(pool_ids, need, remaining, drawn):
+    """补足牌堆：先补本周期从未抽过的牌，全部抽过才开启新周期。
+
+    保证「每道题在本周期内至多出现一次」；即使 need 不能整除题库大小，
+    也不会在覆盖全池之前提前重复某几道题。
     """
-    从题库中按题型比例抽取题目（v2.9.46 六档优先级）
-    - 各题型数量是「其余档位」的名额：错题本 + 上次答错全量先抽，不受此数量限制
-    - 其余档位不足时全部抽取
+    while len(remaining) < need:
+        in_remain = set(remaining)
+        in_drawn = set(drawn)
+        never = [qid for qid in pool_ids if qid not in in_remain and qid not in in_drawn]
+        if never:
+            random.shuffle(never)
+            remaining = remaining + never
+            continue
+        # 本周期已全部抽过：剩余牌保留在前，其余牌重新洗牌，开启新周期
+        drawn = []
+        rest = [qid for qid in pool_ids if qid not in in_remain]
+        random.shuffle(rest)
+        remaining = remaining + rest
+        break
+    return remaining, drawn
+
+
+def _deck_state(decks, dk, id_map):
+    """规范化牌堆状态：{'remaining': [...], 'drawn': [...]}，兼容旧列表格式"""
+    raw = decks.get(dk)
+    if isinstance(raw, dict):
+        rem_raw, drawn_raw = raw.get("remaining") or [], raw.get("drawn") or []
+    elif isinstance(raw, list):
+        rem_raw, drawn_raw = raw, []
+    else:
+        rem_raw, drawn_raw = [], []
+    seen = set()
+    remaining = []
+    for qid in rem_raw:
+        if qid in id_map and qid not in seen:
+            seen.add(qid)
+            remaining.append(qid)
+    drawn = []
+    for qid in drawn_raw:
+        if qid in id_map and qid not in seen:
+            seen.add(qid)
+            drawn.append(qid)
+    return remaining, drawn
+
+
+def draw_from_mock_deck(items, need, deck_key, deck_subkey="", user_id=None):
+    """洗牌袋轮转随机：仅用于模拟考试，不读任何答题统计、不掺优先级。
+
+    每个（用户 × 题库 × 科目 × 题型/案例）维护一副牌：
+      - 牌堆保存本周期尚未抽过的 ID（随机顺序），另记录本周期已抽过的 ID；
+      - 每次从牌头取 need 张并移出牌堆；
+      - 剩余不足 need 时先补本周期从未抽过的牌，全池抽完才重新洗牌开新周期；
+      - 题库增删后按当前题源过滤牌堆，已删除题目自动失效。
+
+    这样既是纯随机、又不会在少数几轮里锁死在同一批题上。
+    """
+    need = int(need or 0)
+    if not items or need <= 0:
+        return []
+    id_map = {}
+    for it in items:
+        qid = str(it.get("id", ""))
+        if qid:
+            id_map[qid] = it
+    pool_ids = list(id_map.keys())
+    need = min(need, len(pool_ids))
+    if need <= 0:
+        return []
+
+    decks = _load_mock_decks(user_id)
+    dk = f"{deck_key}|{deck_subkey}" if deck_subkey else str(deck_key)
+    remaining, drawn = _deck_state(decks, dk, id_map)
+    remaining, drawn = _deck_refill(pool_ids, need, remaining, drawn)
+    chosen = remaining[:need]
+    decks[dk] = {"remaining": remaining[need:], "drawn": drawn + chosen}
+    try:
+        _save_mock_decks(decks, user_id)
+    except Exception:
+        pass  # 牌堆持久化失败不阻断本次考试，下次自动重建
+    return [id_map[qid] for qid in chosen]
+
+
+def draw_case_deck(cases, need_subs, deck_key, sub_count_fn, user_id=None):
+    """按案例单位从洗牌袋抽案例，累计子题数达到 need_subs 为止（一次读写完成）。
+
+    与客观题共用一个用户级牌堆状态，子键为 `<deck_key>|cases`。
+    同样遵守「本周期不重复」的轮转规则，保证多轮模考的案例覆盖铺开。
+    """
+    need_subs = int(need_subs or 0)
+    id_map = {str(cs["id"]): cs for cs in cases}
+    pool_ids = list(id_map.keys())
+    if not pool_ids or need_subs <= 0:
+        return []
+    sub_counts = {cid: int(sub_count_fn(cs) or 0) for cid, cs in id_map.items()}
+    total_available = sum(sub_counts.values())
+    if total_available <= 0:
+        return []
+    need_subs = min(need_subs, total_available)
+    decks = _load_mock_decks(user_id)
+    dk = f"{deck_key}|cases"
+    remaining, drawn = _deck_state(decks, dk, id_map)
+    selected = []
+    total_subs = 0
+    picked_ids = set()
+    while total_subs < need_subs:
+        if not remaining:
+            remaining, drawn = _deck_refill(pool_ids, 1, remaining, drawn)
+        cid = remaining.pop(0)
+        n = sub_counts.get(cid, 0)
+        if n <= 0 or cid in picked_ids:
+            continue
+        picked_ids.add(cid)
+        drawn.append(cid)
+        selected.append(id_map[cid])
+        total_subs += n
+    decks[dk] = {"remaining": remaining, "drawn": drawn}
+    try:
+        _save_mock_decks(decks, user_id)
+    except Exception:
+        pass
+    return selected
+
+
+def clear_mock_decks(deck_key=None, user_id=None):
+    """清空模拟考试洗牌袋（换题库/管理员重置时使用；deck_key=None 清空全部）"""
+    decks = _load_mock_decks(user_id)
+    if deck_key is None:
+        decks.clear()
+    else:
+        for k in list(decks.keys()):
+            if k == str(deck_key) or k.startswith(f"{deck_key}|"):
+                decks.pop(k, None)
+    _save_mock_decks(decks, user_id)
+
+
+def extract_questions(questions, dan_count=40, duo_count=30, pan_count=30,
+                      indefinite_count=0, shuffle_types=False, stats=None,
+                      priority=True, deck_key=None, user_id=None):
+    """
+    从题库中按题型比例抽取题目。
+
+    - priority=True（默认，专项训练/综合训练）：走 `_priority_sample` 三段式优先级
+      （错题/上次答错 → 从未答过 → 最久未答 LRU），count 是每题型硬上限。
+    - priority=False（模拟考试）：完全不读答题统计，走 `draw_from_mock_deck`
+      洗牌袋轮转随机；deck_key 为空时退化为每轮独立 `random.sample`。
     - 默认按 单选→多选→判断→案例题 顺序排列（不混排）
     - shuffle_types=True 时打乱题型顺序（保持同类题内部连续）
-    - 支持案例题 (案例题)
-    - stats: 可选，预加载的答题统计，避免重复加载
+    - stats: 可选，预加载的答题统计，仅 priority=True 时使用
+    - user_id: 洗牌袋所属用户；None 时取当前上下文用户
     """
-    # 复用已加载的统计（避免重复 I/O）
-    if stats is None:
-        stats = load_question_stats()
-
     singles = [q for q in questions if q["type"] == "single"]
     multis = [q for q in questions if q["type"] == "multi"]
     judges = [q for q in questions if q["type"] == "judge"]
     indefinites = [q for q in questions if q["type"] == "案例题"]
 
-    selected_s = _priority_sample(singles, min(dan_count, len(singles)), None, stats)
-    selected_m = _priority_sample(multis, min(duo_count, len(multis)), None, stats)
-    selected_j = _priority_sample(judges, min(pan_count, len(judges)), None, stats)
-    selected_i = _priority_sample(indefinites, min(indefinite_count, len(indefinites)), None, stats)
+    if not priority:
+        uid = user_id if user_id is not None else get_current_user_id()
+
+        def _pick(group, num, subkey):
+            if deck_key:
+                return draw_from_mock_deck(group, num, deck_key, subkey, user_id=uid)
+            return random.sample(group, min(num, len(group)))
+
+        selected_s = _pick(singles, dan_count, "single")
+        selected_m = _pick(multis, duo_count, "multi")
+        selected_j = _pick(judges, pan_count, "judge")
+        selected_i = _pick(indefinites, indefinite_count, "案例题")
+    else:
+        # 复用已加载的统计（避免重复 I/O）
+        if stats is None:
+            stats = load_question_stats()
+        selected_s = _priority_sample(singles, min(dan_count, len(singles)), None, stats)
+        selected_m = _priority_sample(multis, min(duo_count, len(multis)), None, stats)
+        selected_j = _priority_sample(judges, min(pan_count, len(judges)), None, stats)
+        selected_i = _priority_sample(indefinites, min(indefinite_count, len(indefinites)), None, stats)
 
     if shuffle_types:
         blocks = []

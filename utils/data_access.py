@@ -620,6 +620,12 @@ class DataAccess:
     def save_config(self, config: dict, user_id=None) -> None:
         raise NotImplementedError
 
+    def get_user_config_value(self, key, default=None, user_id=None):
+        raise NotImplementedError
+
+    def set_user_config_value(self, key, value, user_id=None) -> None:
+        raise NotImplementedError
+
     def get_app_config(self, key, default=None):
         raise NotImplementedError
 
@@ -3119,6 +3125,43 @@ class SQLiteDataAccess(DataAccess):
                     INSERT OR REPLACE INTO user_config (user_id, key, value)
                     VALUES (?, ?, ?)
                 """, (uid, key, json.dumps(value, ensure_ascii=False)))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def get_user_config_value(self, key, default=None, user_id=None):
+        """读取 user_config 中单个键（避免 load_config 全量解析所有配置）"""
+        uid = self._uid(user_id)
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT value FROM user_config WHERE user_id = ? AND key = ?",
+                (uid, key),
+            )
+            row = cur.fetchone()
+            if row is None or row["value"] is None:
+                return default
+            try:
+                return json.loads(row["value"])
+            except (ValueError, TypeError):
+                return default
+        finally:
+            conn.close()
+
+    def set_user_config_value(self, key, value, user_id=None) -> None:
+        """写入 user_config 中单个键（Postgres 子类经 SQL 方言翻译自动兼容）"""
+        uid = self._uid(user_id)
+        conn = self._get_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT OR REPLACE INTO user_config (user_id, key, value) VALUES (?, ?, ?)",
+                (uid, key, json.dumps(value, ensure_ascii=False)),
+            )
             conn.commit()
         except Exception:
             conn.rollback()

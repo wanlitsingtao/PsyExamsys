@@ -21,6 +21,7 @@ from utils.data_manager import (
     load_case_studies, get_case_sub_questions, get_question_stats,
     sync_session_identity, refresh_stats_cache_after_submit,
     get_mock_exam_config, get_exam_subjects, resolve_mock_rule,
+    draw_case_deck,
 )
 
 
@@ -318,36 +319,36 @@ def _start_subject(subject_key):
         sub_categories = SUPER_CATEGORY_MAP.get(super_cat, [])
         filtered = [q for q in st.session_state.questions if q.get("category", "") in sub_categories]
 
+    # 模拟考试统一采用「洗牌袋轮转随机」（2026-12-25 用户确认方案 B）：
+    # 不读答题统计、不掺错题优先，按（用户 × 题库 × 科目 × 题型/案例）轮转发牌。
+    _et = st.session_state.get("exam_type", "心理学会咨询师四级")
+    _deck_key = f"{_et}|{subject_key}"
+    _deck_uid = sync_session_identity()
+
     indefinite_count = cfg.get("indefinite_count", 0)
     # 案例题：模拟考试保持**内置真实试卷规则** —— 按"子题数量"凑够
     # cfg["indefinite_count"]（如咨询实务 10 道案例小题），
-    # 按案例为单位随机选取、子题按 index_num 排序。
+    # 按案例为单位从洗牌袋抽取、子题按 index_num 排序。
     # （注意：综合训练的"案例个数"口径与此不同，见 extract_case_questions）
     case_backgrounds = {}  # {case_id: background_text} 用于 UI 展示
     case_subs_selected = []  # 被选中的案例子题列表
     if indefinite_count > 0:
-        _et = st.session_state.get("exam_type", "心理学会咨询师四级")
         # 初级双科：按 subject_key 直接 SQL 过滤案例，避免两科案例串题。
         # 四级/三级案例没有科目（subject_key 均为空），传 None 表示不过滤。
         _subject_key = subject_key if subject_key in ("junior_basic", "junior_skill") else None
-        # 过滤掉没有子题的脏案例背景记录
-        cases = [
-            cs for cs in load_case_studies(exam_type=_et, subject_key=_subject_key)
-            if get_case_sub_questions(cs["id"])
-        ]
+        # 过滤掉没有子题的脏案例背景记录（一次取齐子题，避免重复查库）
+        all_cases = load_case_studies(exam_type=_et, subject_key=_subject_key)
+        case_subs_map = {cs["id"]: get_case_sub_questions(cs["id"]) for cs in all_cases}
+        cases = [cs for cs in all_cases if case_subs_map.get(cs["id"])]
         if cases:
-            import random
-            random.shuffle(cases)
-            selected_cases = []
-            total_subs = 0
-            for cs in cases:
-                selected_cases.append(cs)
-                total_subs += len(get_case_sub_questions(cs["id"]))
-                if total_subs >= indefinite_count:
-                    break
+            selected_cases = draw_case_deck(
+                cases, indefinite_count, _deck_key,
+                sub_count_fn=lambda cs: len(case_subs_map[cs["id"]]),
+                user_id=_deck_uid,
+            )
             # 收集被选案例的全部子题（按 index_num 排序）
             for cs in selected_cases:
-                subs = get_case_sub_questions(cs["id"])
+                subs = case_subs_map[cs["id"]]
                 for sub in subs:
                     sub["case_study_id"] = cs["id"]
                     case_subs_selected.append(sub)
@@ -357,10 +358,6 @@ def _start_subject(subject_key):
                 if bg_text:
                     case_backgrounds[cs["id"]] = bg_text
 
-    # 预加载统计，避免 extract_questions 内重复全量加载
-    _stats = load_question_stats(
-        exam_type=st.session_state.get("exam_type", "心理学会咨询师四级"),
-        user_id=st.session_state.get("_user_id"))
     selected = extract_questions(
         filtered,
         dan_count=cfg["single_count"],
@@ -368,7 +365,9 @@ def _start_subject(subject_key):
         pan_count=cfg["judge_count"],
         indefinite_count=0,  # 案例题过滤掉，下面单独追加
         shuffle_types=False,
-        stats=_stats,
+        priority=False,      # 模拟考试：完全放开，洗牌袋轮转随机
+        deck_key=_deck_key,
+        user_id=_deck_uid,
     )
 
     # 案例题子题追加到试卷末尾（严格裁剪到配置题数）
@@ -385,7 +384,10 @@ def _start_subject(subject_key):
     multi_end = single_end + sum(1 for q in selected if q["type"] == "multi")
     judge_end = multi_end + sum(1 for q in selected if q["type"] == "judge")
 
-    # 预填不确定开关：历史标记为不确定的题目默认打开
+    # 预填不确定开关：历史标记为不确定的题目默认打开（仅用于 UI 标记，不参与抽题）
+    _stats = load_question_stats(
+        exam_type=_et,
+        user_id=st.session_state.get("_user_id"))
     _pre_uncertain = {qid for qid, s in _stats.items() if s.get("self_uncertainty", 0) > 0}
 
     st.session_state.mock_subject = subject_key
